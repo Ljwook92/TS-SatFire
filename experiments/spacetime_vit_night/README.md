@@ -52,3 +52,23 @@ later slots within a window. TS counts successive available images. Some event
 series have missing calendar dates. BA input maps retain cumulative features
 through each image date even with short windows. The reference column uses
 [SwinUNETR-3D, Table 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC12630597/#Tab5).
+
+### Last-day evaluation on the current GPU
+
+Run `bash last_day.sh /absolute/path/to/ts4-night-run` in the GPU allocation.
+It waits for completed summaries from all six models, then uses their frozen
+validation-selected checkpoints, the original normalization, and a threshold
+of 0.5. The launcher writes a new `lengths_2_4_6/last-day-*/` directory.
+The source split matches upstream ROI and evaluation IDs at revision
+`da7573219967edfe17e317310b66fd8a913f4a2e`; train event 24332700 lacks imagery.
+
+Each target requires six consecutive calendar dates in the shared cache. Each
+model uses only its last two, four or six observations ending on the target;
+BA cumulative features still start at the event's first observation. The old
+comparison on each retained event-date uses its earliest-ending archived paper
+window. Archived masks and counts are checked against the last-day truth.
+Both methods weight each target date once per event, and each event equally
+in the macro IoU. Pooled IoU sums pixel counts first. The original empty-union
+convention (IoU of one) is retained. Changes in `comparison.csv` are percentage
+points relative to this paired baseline. AF is reported for all official test
+events and again excluding Camp, Tubbs and Creek; BA keeps all official test events.
