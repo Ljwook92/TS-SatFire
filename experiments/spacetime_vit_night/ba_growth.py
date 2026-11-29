@@ -48,14 +48,14 @@ def score_pair(old, today, event, day):
 
 
 @torch.inference_mode()
-def run_pairs(cache, net, targets, device):
+def iter_pairs(cache, net, targets, device):
     from window_run import Windows
 
     dataset = Windows(cache, ['test_ba'], 'dense', day_only=False, ts=4)
     eligible = set(targets[['event', 'date']].itertuples(index=False, name=None))
     needed = eligible | {(e, yesterday(d)) for e, d in eligible}
     prev_key, old = None, None
-    rows = []
+    delivered = 0
     for idx, (event, _, window) in enumerate(dataset.windows):
         end = window[-1].date
         key = (event, end)
@@ -69,12 +69,19 @@ def run_pairs(cache, net, targets, device):
         if key in eligible:
             if prev_key != (event, yesterday(end)):
                 raise ValueError(f'Prior prediction unavailable: {key}')
-            rows.extend(score_pair(old, today, event, end))
-            if len(rows) % 600 == 0:
-                print(f'{len(rows)//6}/{len(eligible)} dates', flush=True)
+            yield event, end, old, today, window[-2:]
+            delivered += 1
+            if delivered % 100 == 0:
+                print(f'{delivered}/{len(eligible)} dates', flush=True)
         old, prev_key = today, key
-    if len(rows) != 6*len(eligible):
+    if delivered != len(eligible):
         raise ValueError('Incomplete target coverage')
+
+
+def run_pairs(cache, net, targets, device):
+    rows = []
+    for event, day, old, today, _ in iter_pairs(cache, net, targets, device):
+        rows.extend(score_pair(old, today, event, day))
     return pd.DataFrame(rows)
 
 
