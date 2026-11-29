@@ -42,7 +42,7 @@ def frames_for_ts(cache, clean, reference):
             not (pd.to_datetime(rows.target_date)-pd.to_datetime(rows.first_input)).dt.days.eq(rows.ts).all()):
         raise ValueError('Invalid incident partition or windows')
     for name, role in [('training_windows','train'),('val_windows','val')]:
-        old = pd.read_csv(reference/f'{name}.csv',dtype={'event':str})
+        old = pd.read_csv(reference/f'{name}.csv',dtype={'event':str,'component':str})
         cols = ['event','target_date','target_index','nan_zero_positives','component']
         def comparable(f):
             return f[cols].sort_values(cols[:2]).reset_index(drop=True)
