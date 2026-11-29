@@ -57,7 +57,7 @@ def train_norm(cache, meta, events):
     return mu.astype('f4')[:,:,None,None],sd.astype('f4')[:,:,None,None]
 
 
-def oof_model(data, meta, events, folder, device):
+def oof_model(data, meta, events, folder, device, ts=4):
     from window_run import NightViT
     from run import objective, save
     folder.mkdir(exist_ok=True)
@@ -73,7 +73,7 @@ def oof_model(data, meta, events, folder, device):
     with np.load(path) as f:
         subset.mu,subset.sd = f['mu'],f['sd']
     torch.manual_seed(4200)
-    net = NightViT(ts=4).to(device)
+    net = NightViT(ts=ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
     ckpt = folder/'last.pt'
     first = 1
@@ -105,7 +105,7 @@ def oof_model(data, meta, events, folder, device):
 
 
 @torch.inference_mode()
-def write_maps(net,data,rows,root,device):
+def write_maps(net,data,rows,root,device,ts=4):
     keys = {(r.event,r.last_input) for r in rows.itertuples()}
     seen = set()
     for i,(event,_,window) in enumerate(data.windows):
@@ -113,7 +113,7 @@ def write_maps(net,data,rows,root,device):
         key = (event,day)
         if key not in keys:
             continue
-        if date.fromisoformat(day)-date.fromisoformat(window[0].date)!=timedelta(days=3):
+        if date.fromisoformat(day)-date.fromisoformat(window[0].date)!=timedelta(days=ts-1):
             raise ValueError(f'Incomplete ViT history: {key}')
         seen.add(key)
         path = root/event/(day+'.npy')
@@ -132,9 +132,9 @@ def write_maps(net,data,rows,root,device):
 
 
 class SpreadCNN(nn.Module):
-    def __init__(self):
+    def __init__(self,ts=4):
         super().__init__()
-        self.net = nn.Sequential(nn.Conv2d(86,24,3,padding=1),nn.SiLU(),
+        self.net = nn.Sequential(nn.Conv2d(21*ts+2,24,3,padding=1),nn.SiLU(),
                                  nn.Conv2d(24,16,3,padding=2,dilation=2),nn.SiLU(),nn.Conv2d(16,1,1))
         with torch.no_grad():
             self.net[0].weight[:,-2:].zero_()
@@ -144,23 +144,24 @@ class SpreadCNN(nn.Module):
 
 
 class Forecasts:
-    def __init__(self, rows, cache, maps, augmented):
+    def __init__(self, rows, cache, maps, augmented, ts=4):
+        self.ts = ts
         self.rows = list(rows.itertuples(index=False))
         self.cache,self.maps,self.augmented = cache,maps,augmented
 
     def inputs(self,r):
         day = date.fromisoformat(r.target_date)
         seq = []
-        for j in range(4):
-            i = r.target_index-4+j
+        for j in range(self.ts):
+            i = r.target_index-self.ts+j
             with np.load(self.cache/r.event/f'{i:03d}.npz') as z:
-                if str(z['date']) != str(day-timedelta(days=4-j)):
+                if str(z['date']) != str(day-timedelta(days=self.ts-j)):
                     raise ValueError(f'Input date mismatch: {r.event}/{i}')
                 x = z['local']
                 if j==0:
                     x[[3,4,5,6]] = 0
                 seq.append(x)
-                if j==3:
+                if j==self.ts-1:
                     past = np.unpackbits(z['past']).reshape(256,256).astype(bool)
                     owner = z['owner']
         extra = np.load(self.maps/r.event/(r.last_input+'.npy')) if self.augmented else np.zeros((2,256,256),'f4')
@@ -207,7 +208,7 @@ def fit_head(ds,val,out,device):
     from run import objective,save
     out.mkdir(exist_ok=True)
     torch.manual_seed(4211)
-    net = SpreadCNN().to(device)
+    net = SpreadCNN(ds.ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0005)
     history,best,weights,best_epoch = [],-1.,None,0
     last = out/'last.pt'

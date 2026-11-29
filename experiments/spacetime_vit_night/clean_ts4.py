@@ -12,12 +12,12 @@ from clean_split import prepare
 from last_day import DATE, audit_split, target_dates, counts
 
 
-def dataset(cache, roles, targets=None):
+def dataset(cache, roles, targets=None, ts=4):
     from window_run import Windows
-    data = Windows(cache, roles, 'dense', ts=4)
+    data = Windows(cache, roles, 'dense', ts=ts)
     def keep(w):
         event,role,rows = w
-        if rows[0] is None or (pd.Timestamp(rows[-1].date)-pd.Timestamp(rows[0].date)).days != 3:
+        if rows[0] is None or (pd.Timestamp(rows[-1].date)-pd.Timestamp(rows[0].date)).days != ts-1:
             return False
         return targets is None or (role[5:].upper(),event,rows[-1].date) in targets
     data.windows = [w for w in data.windows if keep(w)]
@@ -47,14 +47,14 @@ def frame_iou(f):
     return f.tp.div(union.where(union>0)).fillna(1.)
 
 
-def train(cache, out, device, epochs, batch):
+def train(cache, out, device, epochs, batch, ts=4):
     from window_run import NightViT
     from run import objective, save
     torch.manual_seed(4200)
-    net = NightViT(ts=4).to(device)
+    net = NightViT(ts=ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
-    training = dataset(cache,['train'])
-    validation = dataset(cache,['val'])
+    training = dataset(cache,['train'],ts=ts)
+    validation = dataset(cache,['val'],ts=ts)
     for name,data in [('train',training),('val',validation)]:
         index = [(e,rows[0].date,rows[-1].date) for e,_,rows in data.windows]
         pd.DataFrame(index,columns=['event','start','target']).to_csv(out/f'{name}_windows.csv',index=False)
@@ -98,7 +98,7 @@ def train(cache, out, device, epochs, batch):
                   best_weights=best_weights,best_epoch=best_epoch),out/'last.pt')
         pd.DataFrame(history).to_csv(out/'validation.csv',index=False)
         print(history[-1],flush=True)
-    save(dict(model=best_weights,epoch=best_epoch,ts=4,day_only=False),out/'best.pt')
+    save(dict(model=best_weights,epoch=best_epoch,ts=ts,day_only=False),out/'best.pt')
 
 
 def compare(parent, out, targets, device, archive):
