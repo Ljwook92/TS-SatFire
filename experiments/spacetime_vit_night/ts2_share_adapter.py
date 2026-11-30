@@ -1,5 +1,6 @@
 """Fine-tune only segment offsets on a frozen TS2 label-boundary + AF/BA CNN."""
 import argparse
+from copy import deepcopy
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
@@ -162,12 +163,65 @@ def fit(samples,device,out,epochs=EPOCHS):
     return layer.eval(),mu,sd
 
 
+def find_checkpoint(run, selection):
+    if selection=='latest':
+        paths=list(run.glob('ts2-share-adapter-*/adapter.pt'))
+        if not paths:
+            raise FileNotFoundError(f'No saved adapter.pt under {run}/ts2-share-adapter-*')
+        path=max(paths,key=lambda f:(f.stat().st_mtime_ns,f.name,str(f)))
+    else:
+        path=Path(selection).expanduser()
+        if path.is_dir():
+            path=path/'adapter.pt'
+    if not path.is_file() or path.name!='adapter.pt' or not path.parent.parent.samefile(run):
+        raise ValueError(f'Expected a completed adapter under this lengths run: {path}')
+    return path
+
+
+def load_adapter(path,device):
+    ck=torch.load(path,map_location=device,weights_only=True)
+    mu,sd=ck['mu'],ck['sd']
+    if (ck['epochs']!=EPOCHS or mu.shape!=(35,) or sd.shape!=mu.shape or
+            not mu.isfinite().all() or not sd.isfinite().all() or not (sd>0).all()):
+        raise ValueError(f'Invalid TS2 adapter checkpoint: {path}')
+    layer=nn.Linear(mu.numel(),1,bias=False).to(device)
+    layer.load_state_dict(ck['model'])
+    if not layer.weight.isfinite().all():
+        raise ValueError(f'Nonfinite adapter weights: {path}')
+    return layer.eval(),mu,sd
+
+
+def canonical_scores(data,cnn,device):
+    # Run the original evaluation implementation from the HPC experiment snapshot.
+    # Capture its actual forward output; both compared arms use this same inference.
+    from spread_afba import evaluate as reference_evaluate
+    captured=[]
+    def capture(_net,_args,output):
+        logits=output[0]
+        captured.append((logits.cpu().numpy().copy(),logits.sigmoid().ge(.5).cpu().numpy()))
+    cnn.eval()
+    hook=cnn.register_forward_hook(capture)
+    try:
+        metrics=reference_evaluate(cnn,data,device)
+    finally:
+        hook.remove()
+    if len(captured)!=len(data.rows) or list(zip(metrics.event,metrics.date))!=[
+            (r.event,r.target_date) for r in data.rows]:
+        raise ValueError('Snapshot evaluation returned different dates or number of forwards')
+    return captured,metrics.set_index(KEY,verify_integrity=True)
+
+
 @torch.no_grad()
-def evaluate(data,cnn,fitted,archive,device):
+def evaluate(data,cnn,fitted,archive,device,out):
     layer,mu,sd = fitted
-    rows=[]
-    for r in data.rows:
-        x,past,owner,pos,g,score,base = inputs(data,r,cnn,device)
+    rows,audit=[],[]
+    precision_probe=None
+    captured,replay=canonical_scores(data,cnn,device)
+    for r,(score,thresholded) in zip(data.rows,captured):
+        x,past,owner=data.inputs(r)
+        x,owner=x.numpy(),owner.numpy()
+        base=thresholded & ~past.numpy()
+        pos,g=segments(owner,past.numpy())
         pred = base
         if len(pos):
             n = int(g.max())+1
@@ -181,14 +235,50 @@ def evaluate(data,cnn,fitted,archive,device):
                 not np.array_equal(pred[owner<0],base[owner<0])):
             raise ValueError('Changed budget or exterior')
         y = data.truth(r,past).numpy()
-        if pixel_counts(base,y)!=tuple(archive.loc[(r.event,r.target_date),['tp','fp','fn']]):
-            raise ValueError(f'Archived TS2 label-boundary CNN disagrees at {r.event}/{r.target_date}')
+        key=(r.event,r.target_date)
+        fields=['tp','fp','fn']
+        current=pixel_counts(base,y)
+        if current!=tuple(replay.loc[key,fields]):
+            raise ValueError(f'Baseline mask differs from snapshot evaluator on the same forward: {key}')
+        old=archive.loc[key,fields]
+        if int(old.tp+old.fn)!=int(y.sum()):
+            raise ValueError(f'Archive and replay use different target counts: {key}')
+        record=dict(event=r.event,date=r.target_date,last_input=r.last_input,
+                    near_zero_logits=int((np.abs(score[~past.numpy()])<=1e-4).sum()))
+        for field,a,b in zip(fields,old,current):
+            record['archived_'+field]=int(a)
+            record['replay_'+field]=b
+            record['delta_'+field]=b-int(a)
+        if precision_probe is None and current!=tuple(old):
+            # Diagnostic only, never choose precision on the validation labels.
+            probe=deepcopy(cnn).to(dtype=torch.float64).eval()
+            precise=probe(torch.from_numpy(x)[None].to(device,dtype=torch.float64))[0]
+            precise_map=(precise.sigmoid().cpu().ge(.5)&~past).numpy()
+            precise_counts=pixel_counts(precise_map,y)
+            precision_probe=dict(event=r.event,date=r.target_date,
+                                 changed_pixels_fp32_vs_fp64=int(np.count_nonzero(base!=precise_map)),
+                                 fp64_tp=precise_counts[0],fp64_fp=precise_counts[1],fp64_fn=precise_counts[2],
+                                 fp64_matches_archive_counts=precise_counts==tuple(old))
+            (out/'precision_probe.json').write_text(json.dumps(precision_probe,indent=2))
+            del probe
+        audit.append(record)
         for arm,m in [('baseline',base),('adapter',pred)]:
             tp,fp,fn = pixel_counts(m,y)
             rows.append(dict(event=r.event,date=r.target_date,arm=arm,tp=tp,fp=fp,fn=fn,actual=tp+fn,
                              budget4km=int(m.ravel()[pos].sum()),predicted=tp+fp,
                              iou=tp/(tp+fp+fn) if tp+fp+fn else 1.))
-    return pd.DataFrame(rows)
+    audit=pd.DataFrame(audit)
+    audit.to_csv(out/'baseline_replay_audit.csv',index=False)
+    delta=['delta_tp','delta_fp','delta_fn']
+    mismatch=audit[audit[delta].ne(0).any(axis=1)]
+    if len(mismatch):
+        print(f'ARCHIVE COUNTS DIFFER on {len(mismatch)}/{len(audit)} windows. '
+              'The paired comparison uses only the current frozen-CNN replay.',flush=True)
+        print(mismatch.head(10).to_string(index=False))
+        print('Precision check (diagnostic only):',precision_probe)
+    else:
+        print(f'Archived TP/FP/FN reproduced on all {len(audit)} windows.',flush=True)
+    return pd.DataFrame(rows),len(mismatch)
 
 
 def event_report(frames,out):
@@ -214,7 +304,10 @@ def main():
     from matched_area_lengths import validation_windows
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('lengths_run',type=Path)
-    run=p.parse_args().lengths_run
+    p.add_argument('--eval-only',metavar='CHECKPOINT_OR_LATEST',
+                   help='Skip training; load adapter.pt from a run folder, file, or latest under lengths_run')
+    args=p.parse_args()
+    run=args.lengths_run
     dest=run/'TS2'
     ref=Path((run/'reference').read_text().strip())
     cfg=json.loads((ref/'sources.json').read_text())
@@ -246,15 +339,36 @@ def main():
     arc=pd.read_csv(dest/'spread_frames.csv',dtype={'event':str}).query("source=='label' and arm=='boundary_afba'").set_index(KEY,verify_integrity=True)
     cnn=SpreadCNN(2).cuda().eval().requires_grad_(False)
     cnn.load_state_dict(torch.load(dest/'label_boundary_afba/best.pt',weights_only=True,map_location='cpu')['model'])
-    out=Path(tempfile.mkdtemp(prefix='ts2-share-adapter-',dir=run))
-    print('GPU',torch.cuda.get_device_name(0),'| Results:',out,flush=True)
     def data(w):
         return Forecasts(w,prep/'cache',dest/'inputs',True,2)
-    samples=collect(data(tr),cnn,'cuda')
-    model=fit(samples,'cuda',out)
-    frames=evaluate(data(val),cnn,model,arc,'cuda')
-    report(frames,out)
-    event_report(frames,out)
+    if args.eval_only:
+        checkpoint=find_checkpoint(run,args.eval_only)
+        model=load_adapter(checkpoint,'cuda')
+        out=Path(tempfile.mkdtemp(prefix='evaluation-',dir=checkpoint.parent))
+        print('Evaluation only; loaded:',checkpoint,flush=True)
+    else:
+        out=Path(tempfile.mkdtemp(prefix='ts2-share-adapter-',dir=run))
+        print('Training directory:',out,flush=True)
+        samples=collect(data(tr),cnn,'cuda')
+        model=fit(samples,'cuda',out)
+        checkpoint=out/'adapter.pt'
+    print('GPU',torch.cuda.get_device_name(0),'| Results:',out,flush=True)
+    frames,mismatches=evaluate(data(val),cnn,model,arc,'cuda',out)
+    status=dict(archive_count_mismatch_windows=mismatches, paired_reference='current_snapshot_replay',
+                windows=len(val),adapter=str(checkpoint),torch_version=str(torch.__version__),
+                gpu=torch.cuda.get_device_name(0),cudnn_version=torch.backends.cudnn.version(),
+                cudnn_allow_tf32=torch.backends.cudnn.allow_tf32)
+    for file in [checkpoint,dest/'label_boundary_afba/best.pt',dest/'spread_frames.csv',
+                 run/'code/spread_afba.py']:
+        status.setdefault('sha256',{})[str(file)]=hashlib.sha256(file.read_bytes()).hexdigest()
+    (out/'baseline_status.json').write_text(json.dumps(status,indent=2))
+    result_dir=out
+    if mismatches:
+        result_dir=out/'paired_current_baseline'
+        result_dir.mkdir()
+    report(frames,result_dir)
+    event_report(frames,result_dir)
+    print('Paired metrics:',result_dir,flush=True)
     print('Results:',out)
 
 
