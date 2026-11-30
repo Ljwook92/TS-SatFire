@@ -25,16 +25,32 @@ ARMS = [('archive','full'),('cnn','full'),('vit','full')] + [
 
 
 @torch.inference_mode()
-def probabilities(cnn, vit, x, images, past, medians, archived):
+def probabilities(cnn, vit, x, images, past, medians, archived, joint=None):
     def head(local):
         p = cnn(local[None])[0].sigmoid().cpu().numpy()
         p[past] = 0.
         return p
-    def via_vit(inputs):
-        local = x.clone()
+    def via_vit(inputs, local):
+        local = local.clone()
         local[-2:] = torch.stack([vit(inputs[j:j+1],j)[0,-1].sigmoid() for j in (0,1)])
         return head(local)
-    maps = [archived, head(x), via_vit(images)]
+    if joint is not None:
+        maps = [archived, via_vit(images, x)]
+        for group in joint.values():
+            changed, local = images.clone(), x.clone()
+            for stage, name in group:
+                if stage == 'vit':
+                    changed[:,:,VIT.index(name)] = 0
+                else:
+                    j = CNN.index(name)
+                    channels = [j+21*t for t in range(4)] if j<21 else [84+j-21]
+                    local[channels] = medians[channels,None,None]
+            maps.append(via_vit(changed, local))
+        stack = np.stack(maps,axis=-1)
+        if not np.isfinite(stack).all():
+            raise ValueError('Nonfinite probabilities')
+        return stack
+    maps = [archived, head(x), via_vit(images, x)]
     for j in range(len(CNN)):
         channels = [j+21*t for t in range(4)] if j<21 else [84+j-21]
         local = x.clone()
@@ -43,7 +59,7 @@ def probabilities(cnn, vit, x, images, past, medians, archived):
     for j in range(len(VIT)):
         changed = images.clone()
         changed[:,:,j] = 0
-        maps.append(via_vit(changed))
+        maps.append(via_vit(changed, x))
     stack = np.stack(maps,axis=-1)
     if not np.isfinite(stack).all():
         raise ValueError('Nonfinite probabilities')
@@ -87,8 +103,28 @@ def ranking(f):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('prior_equal_area_run',type=Path)
+    parser.add_argument('--joint-negative', type=Path, metavar='RANKING_CSV',
+                        help='Jointly mask inputs with negative all-date drops in the official ranking')
     args = parser.parse_args()
     prior = args.prior_equal_area_run
+    joint = None
+    arms = ARMS
+    if args.joint_negative:
+        if not args.joint_negative.parent.parent.samefile(prior):
+            raise ValueError('Use the ranking from this fixed-area experiment')
+        all_rows = pd.read_csv(args.joint_negative).query("cohort=='all'")
+        pair = ['stage','variable']
+        if (len(all_rows)!=38 or set(all_rows[pair].itertuples(index=False,name=None))!=set(ARMS[3:])
+                or not (all_rows.events.eq(24) & all_rows.windows.eq(730)).all()):
+            raise ValueError('Expected 38 official input-channel comparisons')
+        # Use the published four-decimal drops; displayed negative zero is a tie.
+        neg = all_rows[all_rows.drop_macro_pp.round(4)<0]
+        both = neg[neg.drop_pooled_pp.round(4)<0]
+        joint = {name:list(frame[pair].itertuples(index=False,name=None))
+                 for name,frame in [('negative_macro',neg),('negative_both',both)]}
+        if (len(neg),len(both))!=(15,6):
+            raise ValueError('Ranking differs from the reported 15 and 6 channel sets')
+        arms = [('archive','full'),('joint','full')]+[('joint',name) for name in joint]
     ref = prior.parent
     cfg = json.loads((ref/'sources.json').read_text())
     clean, prep = Path(cfg['clean']), Path(cfg['prep'])
@@ -111,13 +147,28 @@ def main():
     head, vit = SpreadCNN().cuda().eval(), NightViT(ts=4).cuda().eval()
     head.load_state_dict(torch.load(ref/'boundary_afba/best.pt',map_location='cpu',weights_only=True)['model'])
     vit.load_state_dict(torch.load(clean/'best.pt',map_location='cpu',weights_only=True)['model'])
-    imgs = dataset(clean/'cache',['test_ba'])
-    lookup = {(e,slots[-1].date):i for i,(e,_,slots) in enumerate(imgs.windows)}
-    out = Path(tempfile.mkdtemp(prefix='individual-importance-',dir=prior))
+    prefix = 'joint-negative-' if joint else 'individual-importance-'
+    out = Path(tempfile.mkdtemp(prefix=prefix,dir=prior))
     print('GPU:',torch.cuda.get_device_name(0),'| Output:',out,flush=True)
     medians = torch.from_numpy(training_medians(local(windows['train']))).cuda()
-    rows = windows['test'].sort_values(['event','target_date'])
-    data = local(rows)
+    if joint:
+        (out/'masked_inputs.json').write_text(json.dumps(joint,indent=2))
+    for split in (['test','val'] if joint else ['test']):
+        dest = out/split if joint else out
+        dest.mkdir(exist_ok=True)
+        imgs = dataset(clean/'cache',['test_ba' if split=='test' else 'val'])
+        lookup = {(e,slots[-1].date):i for i,(e,_,slots) in enumerate(imgs.windows)}
+        data = local(windows[split].sort_values(['event','target_date']))
+        print(split,flush=True)
+        f = score_windows(ref, prep, split, data, imgs, lookup, head, vit, medians, arms, joint, expected)
+        if split=='val':
+            keys = windows['val_common'].set_index(['event','target_date']).index
+            f = f[f.set_index(['event','date']).index.isin(keys)]
+        write_tables(f, dest, joint)
+    print('Results:',out,flush=True)
+
+
+def score_windows(ref, prep, split, data, imgs, lookup, head, vit, medians, arms, joint, expected):
     records = []
     previous_event = None
     for i,r in enumerate(data.rows,1):
@@ -132,34 +183,50 @@ def main():
         if (eligible & past.numpy()).any():
             raise ValueError('Boundary overlaps burned mask')
         images = imgs[lookup[r.event,r.last_input]][0]
-        probs = probabilities(head,vit,x.cuda(),images.cuda(),past.numpy(),medians,archived_probability(ref,'test',r))
+        probs = probabilities(head,vit,x.cuda(),images.cuda(),past.numpy(),medians,archived_probability(ref,split,r),joint)
         # Same covariance geometry for all arms. RHS contains each arm's own past residuals.
         field = None
         if previous_date==r.last_input and previous is not None and eligible.any():
             field = krige(previous,xy[eligible])
         masks = []
-        for j in range(len(ARMS)):
+        for j in range(len(arms)):
             p = probs[:,:,j]
             mask = p>=.5
             if field is not None:
                 mask = fixed_area_mask(mask,eligible,p[eligible]+FIXED*field[:,j])
             masks.append(mask)
         truth = data.truth(r,past).numpy()
-        for (stage,name),mask in zip(ARMS,masks):
+        for (stage,name),mask in zip(arms,masks):
             tp = int((mask&truth).sum())
             fp,fn = int(mask.sum())-tp,int(truth.sum())-tp
-            if stage=='archive' and (tp,fp,fn)!=tuple(expected.loc[(r.event,r.target_date),['tp','fp','fn']]):
+            if split=='test' and stage=='archive' and (tp,fp,fn)!=tuple(expected.loc[(r.event,r.target_date),['tp','fp','fn']]):
                 raise ValueError(f'Official fixed-area counts differ at {r.event}/{r.target_date}')
             records.append(dict(event=r.event,date=r.target_date,stage=stage,variable=name,tp=tp,fp=fp,fn=fn,
                                 iou=tp/(tp+fp+fn) if tp+fp+fn else 1.))
         previous = residual_support(xy,blocks,eligible,truth,probs)
         previous_date = r.target_date
         if i%25==0:
-            print(f'{i}/{len(rows)} official windows',flush=True)
-    f = pd.DataFrame(records)
+            print(f'{i}/{len(data.rows)} windows',flush=True)
+    return pd.DataFrame(records)
+
+
+def write_tables(f, out, joint):
     stats, table = ranking(f)
     f.to_csv(out/'dates.csv',index=False)
     stats.to_csv(out/'scores.csv',index=False)
+    if joint:
+        base = stats.query("stage=='joint' and variable=='full'").set_index('cohort')
+        for col in ('macro','pooled','fp','fn'):
+            diff = stats[col]-stats.cohort.map(base[col])
+            if col in ('macro','pooled'):
+                stats['delta_'+col+'_pp'] = 100*diff
+            else:
+                stats['delta_'+col] = diff
+        stats.to_csv(out/'comparison.csv',index=False)
+        stats['사건별 평균 IoU (pooled IoU)'] = [f'{m:.2%} ({p:.2%})' for m,p in zip(stats.macro,stats.pooled)]
+        print(stats[['cohort','stage','variable','events','windows','사건별 평균 IoU (pooled IoU)',
+                     'fp','fn','delta_macro_pp','delta_pooled_pp','delta_fp','delta_fn']].round(4).to_string(index=False))
+        return
     table.to_csv(out/'ranking.csv',index=False)
     for t in [stats[stats.variable.eq('full')].copy(),table]:
         t['사건별 평균 IoU (pooled IoU)'] = [f'{m:.2%} ({p:.2%})' for m,p in zip(t.macro,t.pooled)]
