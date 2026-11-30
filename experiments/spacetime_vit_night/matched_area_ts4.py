@@ -56,6 +56,8 @@ def compare_days(data, models, archive, device):
             scores = counts(prediction, truth)
             records.append((*key, mode, *scores, int(prediction.sum())))
         for arm, mask in zip(ARMS, masks):
+            if archive is None:
+                continue
             expected = tuple(archive.loc[(*key, arm), COUNTS])
             if counts(mask, truth) != expected:
                 raise ValueError(f'Frozen 0.5 result differs at {key}, {arm}: expected {expected}')
