@@ -57,7 +57,7 @@ def train_norm(cache, meta, events):
     return mu.astype('f4')[:,:,None,None],sd.astype('f4')[:,:,None,None]
 
 
-def oof_model(data, meta, events, folder, device, ts=4):
+def oof_model(data, meta, events, folder, device, ts=4, model_factory=None):
     from window_run import NightViT
     from run import objective, save
     folder.mkdir(exist_ok=True)
@@ -73,7 +73,7 @@ def oof_model(data, meta, events, folder, device, ts=4):
     with np.load(path) as f:
         subset.mu,subset.sd = f['mu'],f['sd']
     torch.manual_seed(4200)
-    net = NightViT(ts=ts).to(device)
+    net = (model_factory or NightViT)(ts=ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
     ckpt = folder/'last.pt'
     first = 1
@@ -132,14 +132,20 @@ def write_maps(net,data,rows,root,device,ts=4):
 
 
 class SpreadCNN(nn.Module):
-    def __init__(self,ts=4):
+    def __init__(self,ts=4,keep_channels=None):
         super().__init__()
-        self.net = nn.Sequential(nn.Conv2d(21*ts+2,24,3,padding=1),nn.SiLU(),
+        self.keep_channels = keep_channels
+        channels = 21*ts+2 if keep_channels is None else len(keep_channels)
+        if keep_channels is not None and tuple(keep_channels[-2:]) != (21*ts,21*ts+1):
+            raise ValueError('AF and BA must be the last two CNN inputs')
+        self.net = nn.Sequential(nn.Conv2d(channels,24,3,padding=1),nn.SiLU(),
                                  nn.Conv2d(24,16,3,padding=2,dilation=2),nn.SiLU(),nn.Conv2d(16,1,1))
         with torch.no_grad():
             self.net[0].weight[:,-2:].zero_()
 
     def forward(self,x):
+        if self.keep_channels is not None:
+            x = x[:,self.keep_channels]
         return self.net(x)[:,0]
 
 
@@ -203,12 +209,12 @@ def pooled(f):
     return float(tp/(tp+fp+fn)) if tp+fp+fn else float('nan')
 
 
-def fit_head(ds,val,out,device):
+def fit_head(ds,val,out,device,model_factory=SpreadCNN):
     from train import boundary_loss
     from run import objective,save
     out.mkdir(exist_ok=True)
     torch.manual_seed(4211)
-    net = SpreadCNN(ds.ts).to(device)
+    net = model_factory(ds.ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0005)
     history,best,weights,best_epoch = [],-1.,None,0
     last = out/'last.pt'

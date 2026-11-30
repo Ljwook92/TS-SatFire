@@ -47,11 +47,11 @@ def frame_iou(f):
     return f.tp.div(union.where(union>0)).fillna(1.)
 
 
-def train(cache, out, device, epochs, batch, ts=4):
+def train(cache, out, device, epochs, batch, ts=4, model_factory=None):
     from window_run import NightViT
     from run import objective, save
     torch.manual_seed(4200)
-    net = NightViT(ts=ts).to(device)
+    net = (model_factory or NightViT)(ts=ts).to(device)
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
     training = dataset(cache,['train'],ts=ts)
     validation = dataset(cache,['val'],ts=ts)

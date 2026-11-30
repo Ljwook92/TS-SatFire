@@ -6,21 +6,27 @@ from model import SpaceTimeBlock
 
 
 class NightViT(nn.Module):
-    def __init__(self, width=32, ts=4):
+    def __init__(self, width=32, ts=4, keep_channels=None):
         super().__init__()
         # 13 features, a daytime validity flag and a night-pair validity flag.
-        self.patch = nn.Conv2d(15, width, 4, stride=4)
+        self.keep_channels = keep_channels
+        channels = 15 if keep_channels is None else len(keep_channels)
+        if keep_channels is not None and tuple(keep_channels[-2:]) != (13,14):
+            raise ValueError('Day and night validity flags must be the last two channels')
+        self.patch = nn.Conv2d(channels, width, 4, stride=4)
         self.position = nn.Parameter(torch.empty(1,1,64,64,width))
         self.day = nn.Parameter(torch.empty(1,ts,1,1,width))
         nn.init.trunc_normal_(self.position, std=.02)
         nn.init.trunc_normal_(self.day, std=.02)
         self.blocks = nn.ModuleList(SpaceTimeBlock(width, shift) for shift in (0,4))
-        self.heads = nn.ModuleList(nn.Sequential(nn.Conv2d(width+15,16,3,padding=1),
+        self.heads = nn.ModuleList(nn.Sequential(nn.Conv2d(width+channels,16,3,padding=1),
                                   nn.GELU(),nn.Conv2d(16,1,1)) for _ in range(2))
 
     def forward(self, x, task):
+        if self.keep_channels is not None:
+            x = x[:,:,self.keep_channels]
         batch, times, channels, h, w = x.shape
-        assert (times, channels, h, w) == (self.day.size(1),15,256,256)
+        assert (times, channels, h, w) == (self.day.size(1),self.patch.in_channels,256,256)
         flat = x.flatten(0,1)
         valid = F.max_pool2d(flat[:, -2:].amax(1,keepdim=True), 4).reshape(batch,times,64,64)>0
         z = self.patch(flat).permute(0,2,3,1).reshape(batch,times,64,64,-1)
