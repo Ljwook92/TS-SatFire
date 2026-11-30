@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 import pandas as pd
+from matched_area_ts4 import select_area
 from scipy.linalg import solve
 from scipy.spatial.distance import cdist
 import torch
@@ -56,7 +57,18 @@ def archived_probability(ref, split, row):
     return prob
 
 
-def run_split(windows, cache, probability, strengths, archive=None):
+def fixed_area_mask(baseline, eligible, corrected):
+    budget = int(baseline[eligible].sum())
+    # Pixels outside the correction region retain their original forecast.
+    scores = np.zeros(eligible.shape, dtype=corrected.dtype)
+    scores[eligible] = corrected
+    pred = (baseline & ~eligible) | select_area(scores, eligible, budget)
+    if pred.sum() != baseline.sum() or not np.array_equal(pred[~eligible], baseline[~eligible]):
+        raise ValueError('Changed daily budget or predictions outside the correction region')
+    return pred
+
+
+def run_split(windows, cache, probability, strengths, archive=None, *, equal_area=False):
     records = []
     processed = 0
     for event, group in windows.groupby('event'):
@@ -83,8 +95,14 @@ def run_split(windows, cache, probability, strengths, archive=None):
             # Freeze all forecasts before opening the current target.
             masks = []
             for strength in strengths:
-                pred = baseline.copy()
-                pred[eligible] = (p[eligible] + strength*field) >= .5
+                corrected = p[eligible] + strength*field
+                if equal_area and strength:
+                    pred = fixed_area_mask(baseline, eligible, corrected)
+                    if not used and not np.array_equal(pred, baseline):
+                        raise ValueError('Changed the unsupported forecast')
+                else:
+                    pred = baseline.copy()
+                    pred[eligible] = corrected >= .5
                 masks.append(pred)
 
             with np.load(folder/f'{row.target_index:03d}.npz') as z:
@@ -166,7 +184,10 @@ def load_windows(ref, prep, clean):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('forecast_run', type=Path)
-    ref = parser.parse_args().forecast_run
+    parser.add_argument('--equal-area-test', action='store_true',
+                        help='Score archived baseline vs fixed-area strength 0.5 on official dates only')
+    args = parser.parse_args()
+    ref = args.forecast_run
     config = json.loads((ref/'sources.json').read_text())
     prep, clean = Path(config['prep']), Path(config['clean'])
     for file, key in [(clean/'split.csv','split_sha256'),(clean/'best.pt','vit_sha256'),
@@ -174,6 +195,27 @@ def main():
         if hashlib.sha256(file.read_bytes()).hexdigest()!=config[key]:
             raise ValueError(f'Parent changed: {file}')
     windows = load_windows(ref,prep,clean)
+    if args.equal_area_test:
+        rows = windows['test']
+        archive = pd.read_csv(ref/'test_frames.csv', dtype={'event':str})
+        archive = archive[archive.arm.eq('boundary_afba')].set_index(['event','date'], verify_integrity=True)
+        frames = run_split(rows, prep/'cache', lambda row: archived_probability(ref,'test',row),
+                           [0., FIXED], archive, equal_area=True)
+        frames['predicted_pixels'] = frames.tp + frames.fp
+        paired = frames.pivot(index=['event','date'], columns='strength', values='predicted_pixels')
+        if len(paired) != 730 or not paired[0.].eq(paired[FIXED]).all():
+            raise ValueError('Official daily forecast areas do not match')
+        results = summarize(frames)
+        results['arm'] = results.strength.map({0.: 'CNN', FIXED: 'kriging_05_equal_area'})
+        out = Path(tempfile.mkdtemp(prefix='ts4-kriging-equal-area-', dir=ref))
+        frames.to_csv(out/'test_dates.csv', index=False)
+        results.to_csv(out/'test_summary.csv', index=False)
+        results['사건별 평균 IoU (pooled IoU)'] = [
+            f'{m:.2%} ({p:.2%})' for m,p in zip(results.macro,results.pooled)]
+        print(results[['cohort','arm','events','windows','사건별 평균 IoU (pooled IoU)','tp','fp','fn',
+                       'delta_macro_pp','delta_pooled_pp','delta_fp','delta_fn']].round(3).to_string(index=False))
+        print('Matched daily prediction counts:', len(paired), '| Results:', out, flush=True)
+        return
     snap = Path((clean/'source').read_text().strip())/'lengths_2_4_6/code'
     sys.path[:0] = [str(ref), str(snap), str(snap/'shared'), str(prep/'code')]
     from spread_afba import Forecasts, SpreadCNN, fold_assignment
