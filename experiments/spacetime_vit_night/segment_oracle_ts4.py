@@ -14,7 +14,7 @@ from segment_counts_ts4 import KEY, allocate, pixel_counts, segments
 
 
 @torch.inference_mode()
-def score(data, head, archived, device):
+def score(data, head, archived, device, daily_total=False):
     rows = []
     for i, r in enumerate(data.rows, 1):
         x, past, owner = data.inputs(r)
@@ -30,7 +30,8 @@ def score(data, head, archived, device):
         quotas = np.bincount(group[y.ravel()[pos]], minlength=len(np.unique(group)))
         if int(quotas.sum()) != ref.within4km_truth:
             raise ValueError('Archive and oracle candidate footprints differ')
-        oracle = allocate(baseline, logits.cpu().numpy(), pos, group, quotas)
+        scores = logits.cpu().numpy()
+        oracle = allocate(baseline, scores, pos, group, quotas)
         inside = owner.numpy() >= 0
         tp, fp, fn = pixel_counts(oracle, y)
         _, fp_in, fn_in = pixel_counts(oracle[inside], y[inside])
@@ -38,12 +39,23 @@ def score(data, head, archived, device):
             raise ValueError('Oracle area or outside predictions differ')
         rows.append(dict(event=r.event,date=r.target_date,arm='oracle_count',tp=tp,fp=fp,fn=fn,
                          within4km_truth=int(quotas.sum()),within4km_fn=fn_in,outside_fn=fn-fn_in))
+        if daily_total:
+            # One pool for all eligible pixels, across all fronts. Same score and tie rule.
+            k = int(quotas.sum())
+            daily = allocate(baseline, scores, pos, np.zeros_like(group), np.array([k]))
+            if (daily[inside].sum()!=k or daily.sum()!=oracle.sum() or
+                    not np.array_equal(daily[~inside],oracle[~inside])):
+                raise ValueError(f'Unpaired area at {r.event}/{r.target_date}')
+            dtp,dfp,dfn = pixel_counts(daily,y)
+            _,_,miss_in = pixel_counts(daily[inside],y[inside])
+            rows.append(dict(event=r.event,date=r.target_date,arm='daily_total',tp=dtp,fp=dfp,fn=dfn,
+                             within4km_truth=k,within4km_fn=miss_in,outside_fn=dfn-miss_in))
         if i%50==0:
             print(f'{i}/{len(data.rows)} paired windows',flush=True)
     return pd.DataFrame(rows)
 
 
-def report(frames, out):
+def report(frames, out, daily_total=False):
     frames = frames.copy()
     frames['actual'] = frames.tp + frames.fn
     union = frames.actual + frames.fp
@@ -62,16 +74,19 @@ def report(frames, out):
     summary = pd.DataFrame(summaries)
     for cohort,g in summary.groupby('cohort',sort=False):
         by_arm = g.set_index('arm')[['macro','pooled','fp','fn']]
-        for ref in ['baseline','segment_count']:
-            d = by_arm.loc['oracle_count']-by_arm.loc[ref]
-            comparisons.append(dict(cohort=cohort,reference=ref,delta_macro_pp=100*d.macro,
+        pairs = [('oracle_count','baseline'),('oracle_count','segment_count')]
+        if daily_total:
+            pairs = [('daily_total','baseline'),('oracle_count','baseline'),('oracle_count','daily_total')]
+        for arm,ref in pairs:
+            d = by_arm.loc[arm]-by_arm.loc[ref]
+            comparisons.append(dict(cohort=cohort,arm=arm,reference=ref,delta_macro_pp=100*d.macro,
                                     delta_pooled_pp=100*d.pooled,delta_fp=int(d.fp),delta_fn=int(d.fn)))
     changes = pd.DataFrame(comparisons)
     summary.to_csv(out/'summary.csv',index=False)
     changes.to_csv(out/'oracle_deltas.csv',index=False)
     summary['사건별 평균 IoU (pooled IoU)'] = [f'{m:.2%} ({p:.2%})' for m,p in zip(summary.macro,summary.pooled)]
     print(summary.drop(columns=['macro','pooled']).to_string(index=False))
-    print('Oracle minus each reference')
+    print('Differences (arm minus reference)')
     print(changes.round(3).to_string(index=False))
 
 
@@ -79,7 +94,9 @@ def main():
     from matched_area_lengths import validation_windows
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('segment_run',type=Path)
-    previous = parser.parse_args().segment_run
+    parser.add_argument('--daily-total',action='store_true',help='Compare baseline, daily total and segment truth quotas')
+    args = parser.parse_args()
+    previous = args.segment_run
     lengths = previous.parent
     ref = Path((lengths/'reference').read_text().strip())
     cfg = json.loads((ref/'sources.json').read_text())
@@ -110,10 +127,13 @@ def main():
     head = SpreadCNN(4).cuda().eval()
     head.load_state_dict(torch.load(ref/'boundary_afba/best.pt',map_location='cpu',weights_only=True)['model'])
     baseline = old[old.arm.eq('baseline')].set_index(KEY)
-    oracle = score(Forecasts(val,prep/'cache',ref/'inputs',True,4),head,baseline,'cuda')
-    out = Path(tempfile.mkdtemp(prefix='oracle-counts-',dir=previous))
+    oracle = score(Forecasts(val,prep/'cache',ref/'inputs',True,4),head,baseline,'cuda',args.daily_total)
+    if args.daily_total:
+        old = old[old.arm.eq('baseline')]
+    prefix = 'daily-total-' if args.daily_total else 'oracle-counts-'
+    out = Path(tempfile.mkdtemp(prefix=prefix,dir=previous))
     oracle.to_csv(out/'oracle_footprint.csv',index=False)
-    report(pd.concat([old,oracle],ignore_index=True)[KEY+['arm','tp','fp','fn']],out)
+    report(pd.concat([old,oracle],ignore_index=True)[KEY+['arm','tp','fp','fn']],out,args.daily_total)
     print('Results:',out)
 
 
