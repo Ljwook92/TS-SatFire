@@ -30,7 +30,9 @@ def segment_features(x, owner, pos, group):
     def mean(field, loc):
         return np.bincount(group, weights=field.ravel()[loc], minlength=len(cap))/cap
     cols = [np.log1p(cap)]
-    for t in range(2):
+    if x.shape[0] not in (44, 86):
+        raise ValueError(f"Expected 2 or 4 days of 21 channels plus AF/BA, got {x.shape}")
+    for t in range((x.shape[0] - 2) // 21):
         f = x[21*t:21*(t+1)]
         for j in (0,1,20,2,3,4,12,13,8,9,10):
             cols.append(mean(f[j],pos))
@@ -178,12 +180,12 @@ def find_checkpoint(run, selection):
     return path
 
 
-def load_adapter(path,device):
+def load_adapter(path,device,ts=2):
     ck=torch.load(path,map_location=device,weights_only=True)
     mu,sd=ck['mu'],ck['sd']
-    if (ck['epochs']!=EPOCHS or mu.shape!=(35,) or sd.shape!=mu.shape or
+    if (ck['epochs']!=EPOCHS or mu.shape!=(5+15*ts,) or sd.shape!=mu.shape or
             not mu.isfinite().all() or not sd.isfinite().all() or not (sd>0).all()):
-        raise ValueError(f'Invalid TS2 adapter checkpoint: {path}')
+        raise ValueError(f'Invalid TS{ts} adapter checkpoint: {path}')
     layer=nn.Linear(mu.numel(),1,bias=False).to(device)
     layer.load_state_dict(ck['model'])
     if not layer.weight.isfinite().all():
