@@ -393,7 +393,7 @@ def main():
                     "protocol",
                     "events",
                     "slots",
-                    "IoU macro (pooled)",
+                    "IOU macro (pooled)",
                     "F1 macro (pooled)",
                     "fp",
                     "fn",
