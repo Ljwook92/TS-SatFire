@@ -172,15 +172,19 @@ def report(frames, folder, role):
     print(role, summary[['cohort','arm','events','windows','IoU (pooled)','F1 (pooled)','fp','fn']].to_string(index=False),sep='\n',flush=True)
 
 
-def run(ref, out):
+def run(ref, out, device):
     cfg = json.loads((ref/'sources.json').read_text())
-    prep, clean = Path(cfg['prep']), Path(cfg['clean'])
+    # A portable bundle preserves the verified source hashes and relative data layout.
+    if (ref/'portable.json').exists():
+        prep, clean = ref/'prep', ref/'clean'
+    else:
+        prep, clean = Path(cfg['prep']), Path(cfg['clean'])
     for path, key in ((prep/'code/assets/windows.csv.gz','window_sha256'),
                       (clean/'best.pt','vit_sha256'), (clean/'split.csv','split_sha256')):
         if digest(path) != cfg[key]:
             raise ValueError(f'Source changed: {path}')
     windows = load_windows(ref, prep, clean)
-    info = dict(reference=str(ref.resolve()), epochs=EPOCHS, sources=cfg,
+    info = dict(reference=str(ref.resolve()), device=device, epochs=EPOCHS, sources=cfg,
                 code=[digest(HERE/p) for p in ['full.py','gated_unet.py']],
                 windows={p:digest(ref/f'{p}_windows.csv') for p in ['training','val','test']},
                 parameters=sum(p.numel() for p in BoundaryUNet(True).parameters()))
@@ -188,19 +192,19 @@ def run(ref, out):
     if config.exists() and json.loads(config.read_text()) != info:
         raise ValueError('Resume configuration changed')
     config.write_text(json.dumps(info,indent=2))
-    print('GPU', torch.cuda.get_device_name(0), '| parameters', info['parameters'], flush=True)
+    print('Device', torch.cuda.get_device_name(0) if device=='cuda' else device, '| parameters', info['parameters'], flush=True)
     def data(rows):
         return Forecasts(rows, prep/'cache', ref/'inputs', True)
-    cuts = choose(windows['train'], data, out, 'cuda')
+    cuts = choose(windows['train'], data, out, device)
     (out/'thresholds.json').write_text(json.dumps(cuts,indent=2))
     print('Training-derived thresholds', cuts, flush=True)
-    nets = {arm:fit(data(windows['train']), arm, out, 'cuda') for arm in ARMS}
+    nets = {arm:fit(data(windows['train']), arm, out, device) for arm in ARMS}
     for role in ['val','test']:
         old = pd.read_csv(ref/f'{role}_frames.csv', dtype={'event':str})
         old = old[old.arm=='boundary_afba'].set_index(KEY, verify_integrity=True)
         expected = windows[role].rename(columns={'target_date':'date'}).set_index(KEY).sort_index()
         pd.testing.assert_index_equal(old.sort_index().index, expected.index)
-        frames = paired(data(windows[role]), nets, cuts, old, 'cuda')
+        frames = paired(data(windows[role]), nets, cuts, old, device)
         if role == 'test':
             # Include the published-in-this-project 39.59% comparison on identical days.
             from ts4_residual_kriging import archived_probability, run_split
@@ -215,8 +219,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--device', choices=['auto','cuda','mps','cpu'], default='auto')
     args = parser.parse_args()
+    if args.device == 'auto':
+        args.device = ('cuda' if torch.cuda.is_available() else
+                       'mps' if torch.backends.mps.is_available() else 'cpu')
+    if args.device == 'cpu':
+        torch.set_num_threads(min(4,torch.get_num_threads()))
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output/'.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args.reference, args.output)
+        run(args.reference, args.output, args.device)
