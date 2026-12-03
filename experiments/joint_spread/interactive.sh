@@ -3,11 +3,17 @@ set -euo pipefail
 root=${SATFIRE_ROOT:-/home/$USER/data/SatFire}
 clean=${SATFIRE_CLEAN:-$root/spacetime_vit_runs/ts4-clean-Knkivi}
 args=(--clean "$clean")
-if [[ ${1:-} == --depth || ${1:-} == --reference3d ]]; then
+if [[ ${1:-} == --depth || ${1:-} == --reference3d || ${1:-} == --long64 ]]; then
     baseline=${2:?Pass the completed ts4-joint-widths directory}
     ref=$(dirname "${baseline%/}")
     tag=depths
-    if [[ $1 == --reference3d ]]; then
+    if [[ $1 == --long64 ]]; then
+        tag=ref3d-long64
+        args+=(--reference3d --batch-size 64 --long64)
+        if [[ -n ${SATFIRE_CONTINUE_FROM:-} ]]; then
+            args+=(--continue-from "$SATFIRE_CONTINUE_FROM")
+        fi
+    elif [[ $1 == --reference3d ]]; then
         tag=ref3d
         args+=(--reference3d --batch-size "${SATFIRE_BATCH:-1}")
         if [[ ${SATFIRE_PROBE:-0} == 1 ]]; then
