@@ -29,6 +29,13 @@ PREVIOUS_DEPTH_SCRIPT = '042411c5f5708976a69e9aa304dfb83de1a11a01c4285ac34e00265
 PREVIOUS_REF_SCRIPT = 'ee4c036389ebff4d5bd368e2748911816bfcefe4664812966149fe215ebcaefd'
 PREVIOUS_BATCH_SCRIPT = '86cf80ca2e4705b0b55678c85f68256113a5229e87f2b73cd1f64b532b9681ac'
 PREVIOUS_LONG_SCRIPT = '7a294bcaaf6eb621720a5defe06081162d99ca5971c00de55e7de817fd0a1e7d'
+PREVIOUS_WIDTHS_SCRIPT = '769ec935504a6b158a8962f3cb6d62f6a7c445e1060e09bedc77cb56da76f34c'
+# A_width32 (both off) is read from the verified width experiment.
+DIRECT_ARMS = {
+    'H_history': dict(width=32, direct_history=True),
+    'M_AFBA': dict(width=32, direct_maps=True),
+    'HM_both': dict(width=32, direct_history=True, direct_maps=True),
+}
 DEPTH_ARMS = {
     'B_double_conv': dict(width=32, double_conv=True),
     'C_extra_scale': dict(width=32, extra_scale=True),
@@ -99,8 +106,20 @@ class ReferenceSpread3D(nn.Module):
         return logits[:, 1] - logits[:, 0]
 
 
+def extend_input(layer, count):
+    """Append zero-weight inputs without reinitializing the original A filters."""
+    wider = type(layer)(layer.in_channels + count, layer.out_channels, layer.kernel_size,
+                        padding=layer.padding)
+    with torch.no_grad():
+        wider.weight.zero_()
+        wider.weight[:, :layer.in_channels].copy_(layer.weight)
+        wider.bias.copy_(layer.bias)
+    return wider
+
+
 class JointModel(nn.Module):
-    def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False, reference3d=False):
+    def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False, reference3d=False,
+                 direct_history=False, direct_maps=False):
         super().__init__()
         self.vit = NightViT()
         self.vit.load_state_dict(torch.load(vit_checkpoint, map_location='cpu', weights_only=True)['model'])
@@ -115,6 +134,14 @@ class JointModel(nn.Module):
         # Initialize shared weights first so they start identically across the depth arms.
         self.extra_scale = extra_scale
         u = self.unet
+        self.direct_history, self.direct_maps = direct_history, direct_maps
+        if direct_history or direct_maps:
+            if width != 32 or double_conv or extra_scale or reference3d:
+                raise ValueError('Direct inputs require the A_width32 architecture')
+            if direct_history:
+                u.full[0] = extend_input(u.full[0], len(HISTORY))
+            if direct_maps:
+                u.up256[0] = extend_input(u.up256[0], 2)
         if extra_scale:
             # Keep the same 128 channels at 64x64 and 32x32. Add the skip at 64x64.
             u.bottom = conv(4*width, 4*width, 3)
@@ -155,18 +182,21 @@ class JointModel(nn.Module):
             video = z.permute(0,4,1,2,3).reshape(batch,64,days,64,64)
             spread = self.unet(seq, self.image_projection(video))
         z = z[:, -1].permute(0,3,1,2)
-        if not self.reference3d:
-            spread = self.decode_2d(seq, z, height, width)
         aux = []
-        if auxiliary:
+        if auxiliary or self.direct_maps:
             hi = F.interpolate(z, size=(height,width), mode='bilinear', align_corners=False)
             inputs = torch.cat((hi,images[:,-1]),1)
             aux = [head(inputs[j::2])[:,0] for j,head in enumerate(self.vit.heads)]
-        return spread, aux
+        if not self.reference3d:
+            # Current ViT probabilities from the final input day, never target masks.
+            maps = torch.stack(aux, dim=1).sigmoid() if self.direct_maps else None
+            spread = self.decode_2d(seq, z, height, width, maps)
+        return spread, aux if auxiliary else []
 
-    def decode_2d(self, seq, z, height, width):
+    def decode_2d(self, seq, z, height, width, maps=None):
         u = self.unet
-        full = u.full(seq[:, ENV])
+        channels = ENV + HISTORY if self.direct_history else ENV
+        full = u.full(seq[:, channels])
         mid = u.mid(F.avg_pool3d(full, (1,2,2)))
         deep = u.deep(F.avg_pool3d(mid, (1,2,2)))
         merged = deep.mean(2) + self.image_projection(z.flatten(0,1).unsqueeze(0))
@@ -178,7 +208,8 @@ class JointModel(nn.Module):
         decoded = u.up128(torch.cat((up,mid[:,:,-1]),1))
         skip = full[:,:,-1] * (1+u.history(seq[:,HISTORY]).squeeze(2).tanh())
         up = F.interpolate(decoded, size=(height,width), mode='bilinear', align_corners=False)
-        return u.out(u.up256(torch.cat((up,skip),1)))[:,0]
+        inputs = (up, skip, maps) if maps is not None else (up, skip)
+        return u.out(u.up256(torch.cat(inputs, 1)))[:,0]
 
 
 class Samples(Forecasts):
@@ -394,10 +425,41 @@ def archived_width32(folder, role, cnn):
     return parts
 
 
+def direct_comparisons(frames, out, role):
+    """Verify per-day pairing and isolate each path with the other path on and off."""
+    key = ['event', 'date']
+    reference = frames[frames.arm.eq('CNN_AFBA')].set_index(key, verify_integrity=True).sort_index()
+    for name, group in frames.groupby('arm'):
+        current = group.set_index(key, verify_integrity=True).sort_index()
+        pd.testing.assert_index_equal(current.index, reference.index)
+        np.testing.assert_array_equal(current.tp + current.fn, reference.tp + reference.fn)
+        if name.endswith('_at_CNN_area'):
+            np.testing.assert_array_equal(current.tp + current.fp, reference.tp + reference.fp)
+    summary = pd.read_csv(out/f'{role}_summary.csv').set_index(['cohort', 'arm'], verify_integrity=True)
+    pairs = [('H_history','A_width32'), ('M_AFBA','A_width32'), ('HM_both','A_width32'),
+             ('HM_both','H_history'), ('HM_both','M_AFBA')]
+    rows = []
+    for cohort in ('all','growth'):
+        for mode, suffix in [('validation_cut',''), ('CNN_area','_at_CNN_area')]:
+            for arm, base in pairs:
+                delta = summary.loc[(cohort, arm+suffix)] - summary.loc[(cohort, base+suffix)]
+                row = dict(cohort=cohort, mode=mode, arm=arm, reference=base)
+                for col in ('macro','pooled','macro_f1','pooled_f1','tp','fp','fn'):
+                    if col in ('tp','fp','fn'):
+                        row['delta_'+col] = int(delta[col])
+                    else:
+                        row['delta_'+col+'_pp'] = 100 * delta[col]
+                rows.append(row)
+    changes = pd.DataFrame(rows)
+    changes.to_csv(out/f'{role}_direct_deltas.csv', index=False)
+    print('Direct inputs (arm minus reference)', changes.round(3).to_string(index=False),
+          sep='\n', flush=True)
+
+
 def check_parent(folder, expected):
     # Only the schedule may change. Keep the old run and its results read-only.
     previous = json.loads((folder/'config.json').read_text())
-    if previous['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT):
+    if previous['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT):
         previous['script_sha256'] = expected['script_sha256']
     if previous != expected:
         raise ValueError(f"Parent must be a matching 20-epoch E_ref3d run with batch size {expected['batch_size']} (not a probe)")
@@ -442,11 +504,19 @@ def run(args):
         for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
             if previous[field] != spec[field]:
                 raise ValueError(f'Incompatible width32 baseline: {field}')
-        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, spec['script_sha256']):
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT, spec['script_sha256']):
             raise ValueError('Unrecognized width32 training script')
         selection = json.loads((baseline/'selection.json').read_text())
         winners['A_width32'] = selection['arms']['width32']
         models = ({'E_ref3d': dict(width=64, reference3d=True)} if args.reference3d else DEPTH_ARMS)
+        if args.direct_inputs:
+            models = DIRECT_ARMS
+            spec.update(batch_size=1, direct_inputs=True)
+            for role in ('val', 'test'):
+                base = pd.read_csv(ref/f'{role}_frames.csv', dtype={'event': str})
+                archived_width32(baseline, role, base[base.arm.eq('boundary_afba')])
+                for label, path in [('cnn', ref), ('widths', baseline)]:
+                    spec[f'{role}_{label}_sha256'] = digest(path/f'{role}_frames.csv')
         spec.pop('widths')
         spec.update(models=models, baseline=str(baseline.resolve()), baseline_choice=winners['A_width32'])
     record = out/'config.json'
@@ -463,7 +533,7 @@ def run(args):
                 check_parent(parent, spec)
         spec.update(epochs=100, patience=15, continue_from=str(parent) if parent else None)
     if saved is not None:
-        if saved['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT):
+        if saved['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT):
             saved['script_sha256'] = spec['script_sha256']
         if saved['script_sha256'] == PREVIOUS_REF_SCRIPT:
             if args.reference3d:
@@ -501,7 +571,10 @@ def run(args):
             net.load_state_dict(ck['model'])
             frames.append(evaluate(net.to(args.device),ds[role],role,ref,arm,ck['threshold']))
             del net
-        report(pd.concat(frames,ignore_index=True),out,role)
+        frame = pd.concat(frames,ignore_index=True)
+        report(frame,out,role)
+        if args.direct_inputs:
+            direct_comparisons(frame, out, role)
     print('Validation-selected model:',chosen,'| Results:',out,flush=True)
 
 
@@ -515,6 +588,8 @@ if __name__=='__main__':
     parser.add_argument('--prep',type=Path)
     parser.add_argument('--depth-baseline', type=Path, help='Completed widths run for the fixed-width depth experiment')
     parser.add_argument('--reference3d', action='store_true', help='Train only the full 3D reference-scale joint model')
+    parser.add_argument('--direct-inputs', action='store_true',
+                        help='A_width32 factorial comparison of direct boundary history and ViT probabilities')
     parser.add_argument('--batch-size', type=int, default=1, help='E_ref3d training windows per optimizer update')
     parser.add_argument('--probe', action='store_true', help='Four training batches only, no checkpoints or evaluation')
     schedule = parser.add_mutually_exclusive_group()
@@ -523,6 +598,8 @@ if __name__=='__main__':
                               help=f'E_ref3d batch {size}, max 100 epochs, validation patience 15')
     parser.add_argument('--continue-from', type=Path, help='Source 20-epoch E batch-64 directory')
     args = parser.parse_args()
+    if args.direct_inputs and (args.reference3d or args.depth_baseline is None):
+        parser.error('--direct-inputs requires --depth-baseline and excludes --reference3d')
     if args.long_batch and (not args.reference3d or args.batch_size != args.long_batch or args.probe):
         parser.error(f'--long{args.long_batch} requires --reference3d --batch-size {args.long_batch} without --probe')
     if args.continue_from and not args.long_batch:
