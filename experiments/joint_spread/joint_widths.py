@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+import time
 import fcntl
 from datetime import date, timedelta
 from pathlib import Path
@@ -25,6 +26,7 @@ EPOCHS = 20
 # Compatible with the original two-width run before depth variants were added.
 ORIGINAL_WIDTH_SCRIPT = 'a9a02de1c538cd70ddf95e023a4bcd7b50ccbc31981ae62a4435514ed8448c46'
 PREVIOUS_DEPTH_SCRIPT = '042411c5f5708976a69e9aa304dfb83de1a11a01c4285ac34e002650a6990bc3'
+PREVIOUS_REF_SCRIPT = 'ee4c036389ebff4d5bd368e2748911816bfcefe4664812966149fe215ebcaefd'
 DEPTH_ARMS = {
     'B_double_conv': dict(width=32, double_conv=True),
     'C_extra_scale': dict(width=32, extra_scale=True),
@@ -126,18 +128,29 @@ class JointModel(nn.Module):
                 u.up64 = nn.Sequential(u.up64, conv(4*width, 4*width, 2))
 
     def forward(self, images, local, auxiliary=False):
-        # The two image streams share ViT weights. They differ in input history.
+        # Keep event and stream identities independent. The ViT treats 2*B streams
+        # as separate sequences, then the spread branch fuses each pair by channel.
+        if images.ndim == 6:
+            if not self.reference3d or images.shape[1] != 2 or local.shape[0] != images.shape[0]:
+                raise ValueError('Batched inputs require paired E_ref3d streams and local maps')
+            images = images.flatten(0, 1)
+        batch = images.size(0) // 2
         streams, days, channels, height, width = images.shape
         flat = images.flatten(0,1)
         valid = F.max_pool2d(flat[:, -2:].amax(1,keepdim=True), 4).reshape(streams,days,64,64)>0
         z = self.vit.patch(flat).permute(0,2,3,1).reshape(streams,days,64,64,32)
         z = (z+self.vit.position+self.vit.day)*valid.unsqueeze(-1)
         for block in self.vit.blocks:
-            z = block(z, valid)
-        seq = local.reshape(1,4,21,height,width).transpose(1,2)
+            # Limit the temporal attention batch (4096 spatial locations per stream).
+            if streams <= 8:
+                z = block(z, valid)
+            else:
+                z = torch.cat([block(a, m) for a, m in zip(z.split(8), valid.split(8))])
+
+        seq = local.reshape(batch,4,21,height,width).transpose(1,2)
         if self.reference3d:
-            # Two streams of 32 features per day, N,C,T,H,W = 1,64,4,64,64.
-            video = z.permute(0,4,1,2,3).flatten(0,1).unsqueeze(0)
+            # Two streams of 32 features per day, N,C,T,H,W = B,64,4,64,64.
+            video = z.permute(0,4,1,2,3).reshape(batch,64,days,64,64)
             spread = self.unet(seq, self.image_projection(video))
         z = z[:, -1].permute(0,3,1,2)
         if not self.reference3d:
@@ -146,7 +159,7 @@ class JointModel(nn.Module):
         if auxiliary:
             hi = F.interpolate(z, size=(height,width), mode='bilinear', align_corners=False)
             inputs = torch.cat((hi,images[:,-1]),1)
-            aux = [head(inputs[j:j+1])[:,0] for j,head in enumerate(self.vit.heads)]
+            aux = [head(inputs[j::2])[:,0] for j,head in enumerate(self.vit.heads)]
         return spread, aux
 
     def decode_2d(self, seq, z, height, width):
@@ -229,7 +242,35 @@ def evaluate(net, ds, role, ref, arm, threshold=None):
     return pd.DataFrame(rows, columns=['event','date','arm','tp','fp','fn'])
 
 
-def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
+def read_batch(data, indices, device):
+    samples = [data.read(data.rows[i], True) for i in indices]
+    samples = [sample for sample in samples if not sample[2].all()]
+    if not samples:
+        return None
+    if len(samples) == 1:
+        images, local, past, owner, y, labels = samples[0]
+        return images, local, (~past)[None].to(device), owner[None].to(device), y[None].to(device), labels[None]
+    images, local, past, owner, y, labels = (torch.stack(col).to(device) for col in zip(*samples))
+    return images, local, ~past, owner, y, labels
+
+
+def window_losses(pred, aux, known, owner, y, labels):
+    # Preserve the single-window Dice, boundary group and auxiliary label masks.
+    # In particular, the same segment ID in two different fires must stay separate.
+    primary, combined = [], []
+    for i in range(len(y)):
+        sl = slice(i, i+1)
+        loss = objective(pred[sl], y[sl], known[sl]) + boundary_loss(pred[sl], owner[sl], y[sl])
+        primary.append(loss)
+        for task, logit in enumerate(aux):
+            valid = labels[sl, 2+task]
+            if valid.any():
+                loss = loss + .25*objective(logit[sl], labels[sl, task], valid)
+        combined.append(loss)
+    return torch.stack(primary).mean(), torch.stack(combined).mean()
+
+
+def fit(ds, ref, checkpoint, out, device, width, *, arm=None, batch_size=1, probe=False, **options):
     torch.manual_seed(SEED)
     arm = arm or f'width{width}'
     out.mkdir(exist_ok=True)
@@ -240,7 +281,7 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
                              {'params':net.image_projection.parameters(),'lr':1.e-4}])
     history = []
     best_state = None
-    if (out/'last.pt').exists():
+    if not probe and (out/'last.pt').exists():
         ck = torch.load(out/'last.pt', map_location='cpu', weights_only=True)
         history = ck['history']
         best_state = ck['best_state']
@@ -251,35 +292,50 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
     for epoch in range(len(history)+1,EPOCHS+1):
         net.train()
         order = torch.randperm(len(ds['train'].rows), generator=torch.Generator().manual_seed(SEED+epoch))
-        running = 0.
-        for step,i in enumerate(order.tolist(),1):
-            r = ds['train'].rows[i]
-            images, local, past, owner, y, labels = ds['train'].read(r,True)
-            known = (~past)[None].to(device)
-            if not known.any(): continue
-            y = y[None].to(device)
+        running, seen, updates = 0., 0, 0
+        batches = order.split(batch_size)
+        print(arm, 'batch size', batch_size, 'batches per epoch', len(batches), flush=True)
+        if device == 'cuda':
+            torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        for step,indices in enumerate(batches,1):
             opt.zero_grad(set_to_none=True)
+            batch = read_batch(ds['train'], indices.tolist(), device)
+            if batch is None:
+                continue
+            images, local, known, owner, y, labels = batch
             pred,aux = net(images,local,True)
-            main_loss = objective(pred,y,known) + boundary_loss(pred,owner[None].to(device),y)
-            if epoch==1 and step==1:
+            main_loss, loss = window_losses(pred, aux, known, owner, y, labels)
+            if epoch==1 and updates==0:
                 grad = torch.autograd.grad(main_loss,net.vit.patch.weight,retain_graph=True)[0].norm().item()
                 if not 0 < grad < float('inf'): raise ValueError('Disconnected ViT')
                 print('Verified spread-only gradient at ViT patch weights:',grad,flush=True)
-            loss = main_loss
-            for task,logit in enumerate(aux):
-                known_aux = labels[2+task:3+task]
-                if known_aux.any():
-                    loss = loss + .25*objective(logit,labels[task:task+1],known_aux)
-            if not torch.isfinite(loss): raise ValueError(f'Invalid loss {r.event} {r.target_date}')
+            if not torch.isfinite(loss): raise ValueError(f'Invalid loss at training rows {indices.tolist()}')
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
             opt.step()
-            if step == 1 and device == 'cuda' and net.reference3d:
-                print('Peak allocated GPU memory so far (GiB):',
-                      round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
-            running += loss.item()
-            if step in (1,10) or step%100==0:
-                print(arm,'epoch',epoch,'step',step,'/ 1408 | mean loss',round(running/step,4),flush=True)
+            updates += 1
+            running += loss.item()*len(y)
+            seen += len(y)
+            if updates in (1,10) or step%100==0 or step==len(batches) or probe:
+                print(arm,'epoch',epoch,'step',step,'/',len(batches),'| windows',seen,
+                      '| mean loss',round(running/seen,4),flush=True)
+                if device == 'cuda':
+                    print('Peak allocated / reserved GiB',
+                          round(torch.cuda.max_memory_allocated()/2**30, 2),
+                          round(torch.cuda.max_memory_reserved()/2**30, 2), flush=True)
+            if probe:
+                if updates == 1:
+                    start = time.perf_counter()
+                    warmup = seen
+                if updates == 4:
+                    print('Training-only probe, windows/s after warmup:',
+                          round((seen-warmup)/(time.perf_counter()-start), 2), flush=True)
+                    return
+        if probe:
+            raise ValueError('Probe requires four nonempty batches')
+        if not updates:
+            raise ValueError('No eligible training windows')
         score,cut = evaluate(net,ds['val'],'val',ref,arm)
         history.append(dict(epoch=epoch,macro=score,threshold=cut))
         if score>best:
@@ -328,7 +384,7 @@ def run(args):
     windows = load_windows(ref,prep,clean)
     if not (cache/'norm.npz').is_file():
         raise FileNotFoundError(f'Clean ViT normalization missing: {cache}/norm.npz')
-    roles = ('train','val','test')
+    roles = ('train',) if args.probe else ('train','val','test')
     for role in roles:
         missing = []
         for row in windows[role].itertuples():
@@ -340,6 +396,8 @@ def run(args):
     spec = dict(seed=SEED, epochs=EPOCHS, widths=[16,32], source=config, script_sha256=digest(Path(__file__)),
                 norm_sha256=digest(cache/'norm.npz'), manifests={name:digest(ref/f'{name}_windows.csv')
                 for name in ('training','val','test')})
+    if args.reference3d:
+        spec.update(batch_size=args.batch_size, probe=args.probe)
     baseline = args.depth_baseline
     winners = {}
     models = {f'width{width}': dict(width=width) for width in spec['widths']}
@@ -348,7 +406,7 @@ def run(args):
         for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
             if previous[field] != spec[field]:
                 raise ValueError(f'Incompatible width32 baseline: {field}')
-        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, spec['script_sha256']):
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, spec['script_sha256']):
             raise ValueError('Unrecognized width32 training script')
         selection = json.loads((baseline/'selection.json').read_text())
         winners['A_width32'] = selection['arms']['width32']
@@ -358,6 +416,10 @@ def run(args):
     record = out/'config.json'
     if record.exists():
         saved = json.loads(record.read_text())
+        if saved['script_sha256'] == PREVIOUS_REF_SCRIPT:
+            if args.reference3d:
+                saved.update(batch_size=1, probe=False)
+            saved['script_sha256'] = spec['script_sha256']
         if ((baseline is None and saved['script_sha256'] == ORIGINAL_WIDTH_SCRIPT)
                 or (not args.reference3d and saved['script_sha256'] == PREVIOUS_DEPTH_SCRIPT)):
             saved['script_sha256'] = spec['script_sha256']
@@ -371,7 +433,10 @@ def run(args):
     print('Device',torch.cuda.get_device_name(0) if args.device=='cuda' else args.device,
           '| train 102/1408, val 13/226, official 24/730',flush=True)
     for arm, options in models.items():
-        winners[arm] = fit(ds, ref, clean/'best.pt', out/arm, args.device, arm=arm, **options)
+        winners[arm] = fit(ds, ref, clean/'best.pt', out/arm, args.device, arm=arm,
+                           batch_size=args.batch_size, probe=args.probe, **options)
+    if args.probe:
+        return
     chosen = max(winners,key=lambda arm:winners[arm]['macro'])
     (out/'selection.json').write_text(json.dumps(dict(selected_by_validation=chosen,arms=winners),indent=2))
     for role in ('val','test'):
@@ -399,7 +464,13 @@ if __name__=='__main__':
     parser.add_argument('--prep',type=Path)
     parser.add_argument('--depth-baseline', type=Path, help='Completed widths run for the fixed-width depth experiment')
     parser.add_argument('--reference3d', action='store_true', help='Train only the full 3D reference-scale joint model')
+    parser.add_argument('--batch-size', type=int, default=1, help='E_ref3d training windows per optimizer update')
+    parser.add_argument('--probe', action='store_true', help='Four training batches only, no checkpoints or evaluation')
     args = parser.parse_args()
+    if not 1 <= args.batch_size <= 1408 or (args.probe and args.batch_size > 352):
+        parser.error('Choose a positive batch size up to 1408 (352 for a four-batch probe)')
+    if not args.reference3d and (args.batch_size != 1 or args.probe):
+        parser.error('Batch and probe options require --reference3d')
     if args.reference3d and args.depth_baseline is None:
         parser.error('--reference3d requires --depth-baseline pointing to the completed widths run')
     args.output.mkdir(parents=True,exist_ok=True)

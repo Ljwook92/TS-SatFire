@@ -9,7 +9,11 @@ if [[ ${1:-} == --depth || ${1:-} == --reference3d ]]; then
     tag=depths
     if [[ $1 == --reference3d ]]; then
         tag=ref3d
-        args+=(--reference3d)
+        args+=(--reference3d --batch-size "${SATFIRE_BATCH:-1}")
+        if [[ ${SATFIRE_PROBE:-0} == 1 ]]; then
+            tag=ref3d-probe
+            args+=(--probe)
+        fi
     fi
     out=${3:-$(mktemp -d "$ref/ts4-joint-$tag-XXXXXX")}
     args+=(--depth-baseline "$baseline")
