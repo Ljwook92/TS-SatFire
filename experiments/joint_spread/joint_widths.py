@@ -30,6 +30,7 @@ PREVIOUS_REF_SCRIPT = 'ee4c036389ebff4d5bd368e2748911816bfcefe4664812966149fe215
 PREVIOUS_BATCH_SCRIPT = '86cf80ca2e4705b0b55678c85f68256113a5229e87f2b73cd1f64b532b9681ac'
 PREVIOUS_LONG_SCRIPT = '7a294bcaaf6eb621720a5defe06081162d99ca5971c00de55e7de817fd0a1e7d'
 PREVIOUS_WIDTHS_SCRIPT = '769ec935504a6b158a8962f3cb6d62f6a7c445e1060e09bedc77cb56da76f34c'
+DIRECT_SCRIPT = '8766a117f5006a1da5320ef0d9f4a67aa83984a38817b6f3e6486bfdf68f9b1a'
 # A_width32 (both off) is read from the verified width experiment.
 DIRECT_ARMS = {
     'H_history': dict(width=32, direct_history=True),
@@ -119,7 +120,7 @@ def extend_input(layer, count):
 
 class JointModel(nn.Module):
     def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False, reference3d=False,
-                 direct_history=False, direct_maps=False):
+                 direct_history=False, direct_maps=False, projection_init='std001'):
         super().__init__()
         self.vit = NightViT()
         self.vit.load_state_dict(torch.load(vit_checkpoint, map_location='cpu', weights_only=True)['model'])
@@ -128,7 +129,14 @@ class JointModel(nn.Module):
             raise ValueError('Reference 3D uses the fixed 64/128/256/512/1024 schedule')
         self.unet = ReferenceSpread3D() if reference3d else SpreadPyramid(width)
         self.image_projection = nn.Conv3d(64, 128, 1) if reference3d else nn.Conv2d(64, 4*width, 1)
-        nn.init.normal_(self.image_projection.weight, std=.001)
+        if projection_init in ('std001', 'std01'):
+            nn.init.normal_(self.image_projection.weight, std=.001 if projection_init == 'std001' else .01)
+        elif projection_init == 'xavier_normal':
+            nn.init.xavier_normal_(self.image_projection.weight)
+        elif projection_init == 'xavier_uniform':
+            nn.init.xavier_uniform_(self.image_projection.weight)
+        else:
+            raise ValueError(f'Unknown projection initialization: {projection_init}')
         nn.init.zeros_(self.image_projection.bias)
 
         # Initialize shared weights first so they start identically across the depth arms.
@@ -304,11 +312,13 @@ def window_losses(pred, aux, known, owner, y, labels):
 
 
 def fit(ds, ref, checkpoint, out, device, width, *, arm=None, batch_size=1, probe=False,
-        max_epochs=EPOCHS, patience=0, continue_from=None, **options):
+        max_epochs=EPOCHS, patience=0, continue_from=None, monitor=None, **options):
     torch.manual_seed(SEED)
     arm = arm or f'width{width}'
     out.mkdir(exist_ok=True)
     net = JointModel(checkpoint, width, **options).to(device)
+    if monitor is not None:
+        monitor(net, 'init', 0, 0)
     print(arm, 'trainable parameters', sum(p.numel() for p in net.parameters()), flush=True)
     opt = torch.optim.AdamW([{'params':net.vit.parameters(),'lr':1.e-5},
                              {'params':net.unet.parameters(),'lr':1.e-4},
@@ -362,6 +372,8 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, batch_size=1, prob
             torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
             opt.step()
             updates += 1
+            if monitor is not None and epoch == 1 and updates in (1, 10, 100):
+                monitor(net, 'early', epoch, updates)
             running += loss.item()*len(y)
             seen += len(y)
             if updates in (1,10) or step%100==0 or step==len(batches) or probe:
@@ -383,6 +395,8 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, batch_size=1, prob
             raise ValueError('Probe requires four nonempty batches')
         if not updates:
             raise ValueError('No eligible training windows')
+        if monitor is not None:
+            monitor(net, 'epoch_end', epoch, updates)
         score,cut = evaluate(net,ds['val'],'val',ref,arm)
         history.append(dict(epoch=epoch,macro=score,threshold=cut))
         if score>best:
@@ -459,7 +473,7 @@ def direct_comparisons(frames, out, role):
 def check_parent(folder, expected):
     # Only the schedule may change. Keep the old run and its results read-only.
     previous = json.loads((folder/'config.json').read_text())
-    if previous['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT):
+    if previous['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT, DIRECT_SCRIPT):
         previous['script_sha256'] = expected['script_sha256']
     if previous != expected:
         raise ValueError(f"Parent must be a matching 20-epoch E_ref3d run with batch size {expected['batch_size']} (not a probe)")
@@ -504,7 +518,7 @@ def run(args):
         for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
             if previous[field] != spec[field]:
                 raise ValueError(f'Incompatible width32 baseline: {field}')
-        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT, spec['script_sha256']):
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT, DIRECT_SCRIPT, spec['script_sha256']):
             raise ValueError('Unrecognized width32 training script')
         selection = json.loads((baseline/'selection.json').read_text())
         winners['A_width32'] = selection['arms']['width32']
@@ -533,7 +547,7 @@ def run(args):
                 check_parent(parent, spec)
         spec.update(epochs=100, patience=15, continue_from=str(parent) if parent else None)
     if saved is not None:
-        if saved['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT):
+        if saved['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, PREVIOUS_WIDTHS_SCRIPT, DIRECT_SCRIPT):
             saved['script_sha256'] = spec['script_sha256']
         if saved['script_sha256'] == PREVIOUS_REF_SCRIPT:
             if args.reference3d:
