@@ -28,6 +28,7 @@ ORIGINAL_WIDTH_SCRIPT = 'a9a02de1c538cd70ddf95e023a4bcd7b50ccbc31981ae62a4435514
 PREVIOUS_DEPTH_SCRIPT = '042411c5f5708976a69e9aa304dfb83de1a11a01c4285ac34e002650a6990bc3'
 PREVIOUS_REF_SCRIPT = 'ee4c036389ebff4d5bd368e2748911816bfcefe4664812966149fe215ebcaefd'
 PREVIOUS_BATCH_SCRIPT = '86cf80ca2e4705b0b55678c85f68256113a5229e87f2b73cd1f64b532b9681ac'
+PREVIOUS_LONG_SCRIPT = '7a294bcaaf6eb621720a5defe06081162d99ca5971c00de55e7de817fd0a1e7d'
 DEPTH_ARMS = {
     'B_double_conv': dict(width=32, double_conv=True),
     'C_extra_scale': dict(width=32, extra_scale=True),
@@ -396,10 +397,10 @@ def archived_width32(folder, role, cnn):
 def check_parent(folder, expected):
     # Only the schedule may change. Keep the old run and its results read-only.
     previous = json.loads((folder/'config.json').read_text())
-    if previous['script_sha256'] == PREVIOUS_BATCH_SCRIPT:
+    if previous['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT):
         previous['script_sha256'] = expected['script_sha256']
     if previous != expected:
-        raise ValueError('Parent must be the matching 20-epoch E_ref3d batch-64 run (not a probe)')
+        raise ValueError(f"Parent must be a matching 20-epoch E_ref3d run with batch size {expected['batch_size']} (not a probe)")
     if not (folder/'E_ref3d/last.pt').is_file():
         raise FileNotFoundError(folder/'E_ref3d/last.pt')
 
@@ -441,7 +442,7 @@ def run(args):
         for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
             if previous[field] != spec[field]:
                 raise ValueError(f'Incompatible width32 baseline: {field}')
-        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, spec['script_sha256']):
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, PREVIOUS_REF_SCRIPT, PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT, spec['script_sha256']):
             raise ValueError('Unrecognized width32 training script')
         selection = json.loads((baseline/'selection.json').read_text())
         winners['A_width32'] = selection['arms']['width32']
@@ -450,7 +451,8 @@ def run(args):
         spec.update(models=models, baseline=str(baseline.resolve()), baseline_choice=winners['A_width32'])
     record = out/'config.json'
     saved = json.loads(record.read_text()) if record.exists() else None
-    if args.long64:
+    parent = None
+    if args.long_batch:
         # Validate A against its original 20-epoch setup before extending E.
         parent = args.continue_from or (saved or {}).get('continue_from')
         if parent:
@@ -461,7 +463,7 @@ def run(args):
                 check_parent(parent, spec)
         spec.update(epochs=100, patience=15, continue_from=str(parent) if parent else None)
     if saved is not None:
-        if saved['script_sha256'] == PREVIOUS_BATCH_SCRIPT:
+        if saved['script_sha256'] in (PREVIOUS_BATCH_SCRIPT, PREVIOUS_LONG_SCRIPT):
             saved['script_sha256'] = spec['script_sha256']
         if saved['script_sha256'] == PREVIOUS_REF_SCRIPT:
             if args.reference3d:
@@ -482,7 +484,7 @@ def run(args):
     for arm, options in models.items():
         winners[arm] = fit(ds, ref, clean/'best.pt', out/arm, args.device, arm=arm,
                            batch_size=args.batch_size, probe=args.probe, max_epochs=spec['epochs'],
-                           patience=spec.get('patience',0), continue_from=parent if args.long64 else None,
+                           patience=spec.get('patience',0), continue_from=parent,
                            **options)
     if args.probe:
         return
@@ -515,13 +517,16 @@ if __name__=='__main__':
     parser.add_argument('--reference3d', action='store_true', help='Train only the full 3D reference-scale joint model')
     parser.add_argument('--batch-size', type=int, default=1, help='E_ref3d training windows per optimizer update')
     parser.add_argument('--probe', action='store_true', help='Four training batches only, no checkpoints or evaluation')
-    parser.add_argument('--long64', action='store_true', help='E_ref3d batch 64, max 100 epochs, validation patience 15')
+    schedule = parser.add_mutually_exclusive_group()
+    for size in (32, 64):
+        schedule.add_argument(f'--long{size}', dest='long_batch', action='store_const', const=size,
+                              help=f'E_ref3d batch {size}, max 100 epochs, validation patience 15')
     parser.add_argument('--continue-from', type=Path, help='Source 20-epoch E batch-64 directory')
     args = parser.parse_args()
-    if args.long64 and (not args.reference3d or args.batch_size != 64 or args.probe):
-        parser.error('--long64 requires --reference3d --batch-size 64 without --probe')
-    if args.continue_from and not args.long64:
-        parser.error('--continue-from requires --long64')
+    if args.long_batch and (not args.reference3d or args.batch_size != args.long_batch or args.probe):
+        parser.error(f'--long{args.long_batch} requires --reference3d --batch-size {args.long_batch} without --probe')
+    if args.continue_from and not args.long_batch:
+        parser.error('--continue-from requires --long32 or --long64')
     if not 1 <= args.batch_size <= 1408 or (args.probe and args.batch_size > 352):
         parser.error('Choose a positive batch size up to 1408 (352 for a four-batch probe)')
     if not args.reference3d and (args.batch_size != 1 or args.probe):
