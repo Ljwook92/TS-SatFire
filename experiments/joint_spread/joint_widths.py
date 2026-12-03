@@ -1,0 +1,273 @@
+"""Joint TS=4 ViT / boundary-gated U-Net for next-day new burned pixels."""
+import argparse
+import json
+import sys
+import fcntl
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'boundary_gate'))
+from full import (Forecasts, load_windows, boundary_loss, objective, save,
+                  report, digest, counts, select_area)
+from gated_unet import ENV, HISTORY, conv
+from night_model import NightViT
+
+CUTS = np.arange(1, 1000, dtype='f4')/1000
+SEED = 4211
+EPOCHS = 20
+
+
+class SpreadPyramid(nn.Module):
+    """Identical spatial scales and history gate for both channel widths."""
+    def __init__(self, width):
+        super().__init__()
+        self.full = conv(len(ENV), width, 3)
+        self.mid = conv(width, 2*width, 3)
+        self.deep = conv(2*width, 4*width, 3)
+        self.history = nn.Sequential(conv(len(HISTORY), width//2, 3),
+                                     nn.Conv3d(width//2, width, (4, 1, 1)))
+        nn.init.zeros_(self.history[-1].weight)
+        nn.init.zeros_(self.history[-1].bias)
+        self.up128 = conv(6*width, 2*width, 2)
+        self.up256 = conv(3*width, width, 2)
+        self.out = nn.Conv2d(width, 1, 1)
+
+
+class JointModel(nn.Module):
+    def __init__(self, vit_checkpoint, width):
+        super().__init__()
+        self.vit = NightViT()
+        self.vit.load_state_dict(torch.load(vit_checkpoint, map_location='cpu', weights_only=True)['model'])
+        self.unet = SpreadPyramid(width)
+        self.image_projection = nn.Conv2d(64, 4*width, 1)
+        nn.init.normal_(self.image_projection.weight, std=.001)
+        nn.init.zeros_(self.image_projection.bias)
+
+    def forward(self, images, local, auxiliary=False):
+        # The two image streams share ViT weights. They differ in input history.
+        streams, days, channels, height, width = images.shape
+        flat = images.flatten(0,1)
+        valid = F.max_pool2d(flat[:, -2:].amax(1,keepdim=True), 4).reshape(streams,days,64,64)>0
+        z = self.vit.patch(flat).permute(0,2,3,1).reshape(streams,days,64,64,32)
+        z = (z+self.vit.position+self.vit.day)*valid.unsqueeze(-1)
+        for block in self.vit.blocks:
+            z = block(z, valid)
+        z = z[:, -1].permute(0,3,1,2)
+        seq = local.reshape(1,4,21,height,width).transpose(1,2)
+        u = self.unet
+        full = u.full(seq[:, ENV])
+        mid = u.mid(F.avg_pool3d(full, (1,2,2)))
+        deep = u.deep(F.avg_pool3d(mid, (1,2,2))).mean(2)
+        merged = deep + self.image_projection(z.flatten(0,1).unsqueeze(0))
+        up = F.interpolate(merged, size=mid.shape[-2:], mode='bilinear', align_corners=False)
+        decoded = u.up128(torch.cat((up,mid[:,:,-1]),1))
+        skip = full[:,:,-1] * (1+u.history(seq[:,HISTORY]).squeeze(2).tanh())
+        up = F.interpolate(decoded, size=(height,width), mode='bilinear', align_corners=False)
+        spread = u.out(u.up256(torch.cat((up,skip),1)))[:,0]
+        aux = []
+        if auxiliary:
+            hi = F.interpolate(z, size=(height,width), mode='bilinear', align_corners=False)
+            inputs = torch.cat((hi,images[:,-1]),1)
+            aux = [head(inputs[j:j+1])[:,0] for j,head in enumerate(self.vit.heads)]
+        return spread, aux
+
+
+class Samples(Forecasts):
+    def __init__(self, rows, cache, spread_cache, device):
+        super().__init__(rows, spread_cache, None, False)
+        self.images = cache
+        self.device = device
+        with np.load(cache/'norm.npz') as z:
+            self.mu = z['mu'][:,:,None,None]
+            self.sd = z['sd'][:,:,None,None]
+
+    def read(self, row, auxiliary):
+        x, past, owner = self.inputs(row)
+        spread = self.truth(row,past)
+        days = np.empty((2,4,15,256,256), dtype='f4')
+        labels = None
+        for i in range(4):
+            day = date.fromisoformat(row.first_input) + timedelta(days=i)
+            with np.load(self.images/row.event/f'{day}.npz') as z:
+                a = np.stack((z['AF'],z['BA'])).astype('f4')
+                scaled = np.clip((a-self.mu)/self.sd,-12,12)
+                days[:,i,:13] = np.where(np.isfinite(scaled), scaled, 0)
+                days[:,i,13] = np.isfinite(a[:,0])
+                days[:,i,14] = np.isfinite(a[:,11:13]).any(1)
+                if auxiliary and i == 3:
+                    labels = torch.from_numpy(np.unpackbits(z['labels'],axis=-1).astype(bool)).to(self.device)
+        if str(day) != row.last_input: raise ValueError('ViT input dates do not match')
+        return torch.from_numpy(days).to(self.device), x[:84].to(self.device), past, owner, spread, labels
+
+
+@torch.inference_mode()
+def evaluate(net, ds, role, ref, arm, threshold=None):
+    net.eval()
+    if threshold is not None:
+        archived = pd.read_csv(ref/f'{role}_frames.csv', dtype={'event':str})
+        gate = archived[archived.arm.eq('boundary_afba')].set_index(['event','date'],verify_integrity=True)
+        if set(gate.index) != {(r.event,r.target_date) for r in ds.rows}:
+            raise ValueError(f'Unpaired archived CNN baseline for {role}')
+    rows, curves = [], {}
+    for r in ds.rows:
+        images, local, past, _, y, _ = ds.read(r, False)
+        p = net(images,local)[0][0].sigmoid().cpu().numpy()
+        if not np.isfinite(p).all(): raise ValueError('Nonfinite probability')
+        y = y.numpy()
+        ok = ~past.numpy()
+        if threshold is None:
+            tp = y.sum() - np.searchsorted(np.sort(p[y]), CUTS)
+            fp = np.count_nonzero(ok & ~y) - np.searchsorted(np.sort(p[ok & ~y]),CUTS)
+            union = y.sum()+fp
+            curves.setdefault(r.event,[]).append(np.divide(tp,union,out=np.ones(len(tp)),where=union>0))
+        else:
+            old = gate.loc[(r.event,r.target_date)]
+            if int(old.tp+old.fn) != y.sum(): raise ValueError('Different target')
+            masks = {arm:ok & (p>=threshold),
+                     arm+'_at_CNN_area':select_area(p,ok,int(old.tp+old.fp))}
+            for name, pred in masks.items():
+                rows.append((r.event,r.target_date,name,*counts(pred,y)))
+    if threshold is None:
+        scores = np.mean([np.mean(v,axis=0) for v in curves.values()],axis=0)
+        ties = np.flatnonzero(scores == scores.max())
+        idx = ties[np.argmin(abs(CUTS[ties]-.5))]
+        return float(scores[idx]), float(CUTS[idx])
+    return pd.DataFrame(rows, columns=['event','date','arm','tp','fp','fn'])
+
+
+def fit(ds, ref, checkpoint, out, device, width):
+    torch.manual_seed(SEED)
+    arm = f'width{width}'
+    out.mkdir(exist_ok=True)
+    net = JointModel(checkpoint,width).to(device)
+    print(arm, 'trainable parameters', sum(p.numel() for p in net.parameters()), flush=True)
+    opt = torch.optim.AdamW([{'params':net.vit.parameters(),'lr':1.e-5},
+                             {'params':net.unet.parameters(),'lr':1.e-4},
+                             {'params':net.image_projection.parameters(),'lr':1.e-4}])
+    history = []
+    best_state = None
+    if (out/'last.pt').exists():
+        ck = torch.load(out/'last.pt', map_location=device, weights_only=True)
+        history = ck['history']
+        best_state = ck['best_state']
+        net.load_state_dict(ck['model'])
+        opt.load_state_dict(ck['opt'])
+    best = max((h['macro'] for h in history),default=-1.)
+    for epoch in range(len(history)+1,EPOCHS+1):
+        net.train()
+        order = torch.randperm(len(ds['train'].rows), generator=torch.Generator().manual_seed(SEED+epoch))
+        running = 0.
+        for step,i in enumerate(order.tolist(),1):
+            r = ds['train'].rows[i]
+            images, local, past, owner, y, labels = ds['train'].read(r,True)
+            known = (~past)[None].to(device)
+            if not known.any(): continue
+            y = y[None].to(device)
+            opt.zero_grad(set_to_none=True)
+            pred,aux = net(images,local,True)
+            main_loss = objective(pred,y,known) + boundary_loss(pred,owner[None].to(device),y)
+            if epoch==1 and step==1:
+                grad = torch.autograd.grad(main_loss,net.vit.patch.weight,retain_graph=True)[0].norm().item()
+                if not 0 < grad < float('inf'): raise ValueError('Disconnected ViT')
+                print('Verified spread-only gradient at ViT patch weights:',grad,flush=True)
+            loss = main_loss
+            for task,logit in enumerate(aux):
+                known_aux = labels[2+task:3+task]
+                if known_aux.any():
+                    loss = loss + .25*objective(logit,labels[task:task+1],known_aux)
+            if not torch.isfinite(loss): raise ValueError(f'Invalid loss {r.event} {r.target_date}')
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            running += loss.item()
+            if step in (1,10) or step%100==0:
+                print('epoch',epoch,'step',step,'/ 1408 | mean loss',round(running/step,4),flush=True)
+        score,cut = evaluate(net,ds['val'],'val',ref,arm)
+        history.append(dict(epoch=epoch,macro=score,threshold=cut))
+        if score>best:
+            best = score
+            best_state = {k:v.detach().cpu().clone() for k,v in net.state_dict().items()}
+        save(dict(model=net.state_dict(),opt=opt.state_dict(),history=history,best_state=best_state),out/'last.pt')
+        print('validation',history[-1],flush=True)
+        (out/'history.json').write_text(json.dumps(history,indent=2))
+    selected = max(history,key=lambda h:h['macro'])
+    save(dict(model=best_state, **selected), out/'best.pt')
+    return selected
+
+
+def run(args):
+    ref, cache, out = args.ref, args.vit_cache, args.output
+    torch.set_num_threads(4)
+    torch.backends.mha.set_fastpath_enabled(False)
+    config = json.loads((ref/'sources.json').read_text())
+    clean = args.clean or Path(config['clean'])
+    prep = args.prep or Path(config['prep'])
+    cache = cache or clean/'cache'
+    for path,key in [(clean/'best.pt','vit_sha256'),(clean/'split.csv','split_sha256'),
+                     (prep/'code/assets/windows.csv.gz','window_sha256')]:
+        if digest(path) != config[key]:
+            raise ValueError(f'Input hash mismatch: {path}')
+    windows = load_windows(ref,prep,clean)
+    if not (cache/'norm.npz').is_file():
+        raise FileNotFoundError(f'Clean ViT normalization missing: {cache}/norm.npz')
+    roles = ('train','val','test')
+    for role in roles:
+        missing = []
+        for row in windows[role].itertuples():
+            first = date.fromisoformat(row.first_input)
+            paths = [cache/row.event/f'{first+timedelta(days=i)}.npz' for i in range(4)]
+            paths += [prep/'cache'/row.event/f'{row.target_index-i:03d}.npz' for i in range(5)]
+            missing.extend(str(p) for p in paths if not p.is_file())
+            if missing: raise FileNotFoundError(f'Missing {role} input: {missing[0]}')
+    spec = dict(seed=SEED, epochs=EPOCHS, widths=[16,32], source=config, script_sha256=digest(Path(__file__)),
+                norm_sha256=digest(cache/'norm.npz'), manifests={name:digest(ref/f'{name}_windows.csv')
+                for name in ('training','val','test')})
+    record = out/'config.json'
+    if record.exists() and json.loads(record.read_text()) != spec:
+        raise ValueError('Resume configuration differs. Choose a new output directory.')
+    record.write_text(json.dumps(spec,indent=2))
+    ds = {role:Samples(windows[role],cache,prep/'cache',args.device) for role in roles}
+    if args.device=='cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA unavailable. Run inside a GPU allocation.')
+    print('Device',torch.cuda.get_device_name(0) if args.device=='cuda' else args.device,
+          '| train 102/1408, val 13/226, official 24/730',flush=True)
+    winners = {}
+    for width in spec['widths']:
+        arm = f'width{width}'
+        winners[arm] = fit(ds,ref,clean/'best.pt',out/arm,args.device,width)
+    chosen = max(winners,key=lambda arm:winners[arm]['macro'])
+    (out/'selection.json').write_text(json.dumps(dict(selected_by_validation=chosen,arms=winners),indent=2))
+    for role in ('val','test'):
+        base = pd.read_csv(ref/f'{role}_frames.csv',dtype={'event':str})
+        frames = [base[base.arm.eq('boundary_afba')].assign(arm='CNN_AFBA')]
+        for width in spec['widths']:
+            arm = f'width{width}'
+            ck = torch.load(out/arm/'best.pt',map_location='cpu',weights_only=True)
+            net = JointModel(clean/'best.pt',width)
+            net.load_state_dict(ck['model'])
+            frames.append(evaluate(net.to(args.device),ds[role],role,ref,arm,ck['threshold']))
+            del net
+        report(pd.concat(frames,ignore_index=True),out,role)
+    print('Validation-selected model:',chosen,'| Results:',out,flush=True)
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('ref',type=Path)
+    parser.add_argument('output',type=Path)
+    parser.add_argument('--device',default='cuda',choices=['cuda','cpu','mps'])
+    parser.add_argument('--vit-cache',type=Path)
+    parser.add_argument('--clean',type=Path)
+    parser.add_argument('--prep',type=Path)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True,exist_ok=True)
+    with (args.output/'run.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args)

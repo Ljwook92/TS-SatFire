@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=${SATFIRE_ROOT:-/home/$USER/data/SatFire}
+clean=${SATFIRE_CLEAN:-$root/spacetime_vit_runs/ts4-clean-Knkivi}
+ref=${1:-$clean/nextday-afba-qkM1L1}
+out=${2:-$(mktemp -d "$ref/ts4-joint-widths-XXXXXX")}
+here=$(cd "$(dirname "$0")" && pwd)
+py=${SATFIRE_PYTHON:-$root/envs/boundary-gpu-v1/bin/python}
+mkdir -p "$out"
+echo "Run: $out"
+export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
+"$py" -c 'import torch; assert torch.cuda.is_available(), "Start inside a GPU allocation"; print(torch.cuda.get_device_name(0), flush=True)'
+args=(--clean "$clean")
+if [[ -n ${SATFIRE_PREP:-} ]]; then args+=(--prep "$SATFIRE_PREP"); fi
+if [[ -n ${SATFIRE_VIT_CACHE:-} ]]; then args+=(--vit-cache "$SATFIRE_VIT_CACHE"); fi
+"$py" -u "$here/joint_widths.py" "$ref" "$out" "${args[@]}" 2>&1 | tee -a "$out/train.log"
