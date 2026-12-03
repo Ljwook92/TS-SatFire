@@ -22,6 +22,9 @@ class NightViT(nn.Module):
         self.heads = nn.ModuleList(nn.Sequential(nn.Conv2d(width+channels,16,3,padding=1),
                                   nn.GELU(),nn.Conv2d(16,1,1)) for _ in range(2))
 
+    def refine_patches(self, z, valid):
+        return z
+
     def decoder_features(self, x):
         if self.keep_channels is not None:
             x = x[:,:,self.keep_channels]
@@ -33,6 +36,7 @@ class NightViT(nn.Module):
         z = (z+self.position+self.day)*valid.unsqueeze(-1)
         for block in self.blocks:
             z = block(z, valid)
+        z = self.refine_patches(z, valid)
         z = F.interpolate(z.flatten(0,1).permute(0,3,1,2), size=(h,w),
                           mode='bilinear', align_corners=False)
         return torch.cat([z, flat], 1)

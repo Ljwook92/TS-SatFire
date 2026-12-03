@@ -8,16 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import rasterio
-from rasterio.crs import CRS
-from rasterio.transform import Affine
-from rasterio.windows import Window
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "spacetime_vit"))
-from prepare import bands
 from run import save
 from window_run import Windows
 from last_day import target_dates
@@ -45,6 +40,12 @@ class TaskViT(NightViT):
 
 
 def prepare_extra(raw, cache, extra, meta):
+    import rasterio
+    from rasterio.crs import CRS
+    from rasterio.transform import Affine
+    from rasterio.windows import Window
+    from prepare import bands
+
     moments = np.zeros((3, 3), dtype=np.float64)
     audit = []
     for event, group in meta.groupby("event"):
