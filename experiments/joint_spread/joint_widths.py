@@ -22,6 +22,13 @@ from night_model import NightViT
 CUTS = np.arange(1, 1000, dtype='f4')/1000
 SEED = 4211
 EPOCHS = 20
+# Compatible with the original two-width run before depth variants were added.
+ORIGINAL_WIDTH_SCRIPT = 'a9a02de1c538cd70ddf95e023a4bcd7b50ccbc31981ae62a4435514ed8448c46'
+DEPTH_ARMS = {
+    'B_double_conv': dict(width=32, double_conv=True),
+    'C_extra_scale': dict(width=32, extra_scale=True),
+    'D_both': dict(width=32, double_conv=True, extra_scale=True),
+}
 
 
 class SpreadPyramid(nn.Module):
@@ -41,7 +48,7 @@ class SpreadPyramid(nn.Module):
 
 
 class JointModel(nn.Module):
-    def __init__(self, vit_checkpoint, width):
+    def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False):
         super().__init__()
         self.vit = NightViT()
         self.vit.load_state_dict(torch.load(vit_checkpoint, map_location='cpu', weights_only=True)['model'])
@@ -49,6 +56,23 @@ class JointModel(nn.Module):
         self.image_projection = nn.Conv2d(64, 4*width, 1)
         nn.init.normal_(self.image_projection.weight, std=.001)
         nn.init.zeros_(self.image_projection.bias)
+
+        # Initialize shared weights first so they start identically across the depth arms.
+        self.extra_scale = extra_scale
+        u = self.unet
+        if extra_scale:
+            # Keep the same 128 channels at 64x64 and 32x32. Add the skip at 64x64.
+            u.bottom = conv(4*width, 4*width, 3)
+            u.up64 = conv(4*width, 4*width, 2)
+        if double_conv:
+            u.full = nn.Sequential(u.full, conv(width, width, 3))
+            u.mid = nn.Sequential(u.mid, conv(2*width, 2*width, 3))
+            u.deep = nn.Sequential(u.deep, conv(4*width, 4*width, 3))
+            u.up128 = nn.Sequential(u.up128, conv(2*width, 2*width, 2))
+            u.up256 = nn.Sequential(u.up256, conv(width, width, 2))
+            if extra_scale:
+                u.bottom = nn.Sequential(u.bottom, conv(4*width, 4*width, 3))
+                u.up64 = nn.Sequential(u.up64, conv(4*width, 4*width, 2))
 
     def forward(self, images, local, auxiliary=False):
         # The two image streams share ViT weights. They differ in input history.
@@ -64,8 +88,12 @@ class JointModel(nn.Module):
         u = self.unet
         full = u.full(seq[:, ENV])
         mid = u.mid(F.avg_pool3d(full, (1,2,2)))
-        deep = u.deep(F.avg_pool3d(mid, (1,2,2))).mean(2)
-        merged = deep + self.image_projection(z.flatten(0,1).unsqueeze(0))
+        deep = u.deep(F.avg_pool3d(mid, (1,2,2)))
+        merged = deep.mean(2) + self.image_projection(z.flatten(0,1).unsqueeze(0))
+        if self.extra_scale:
+            bottom = u.bottom(F.avg_pool3d(deep, (1,2,2))).mean(2)
+            up64 = F.interpolate(bottom, size=merged.shape[-2:], mode='bilinear', align_corners=False)
+            merged = u.up64(merged + up64)
         up = F.interpolate(merged, size=mid.shape[-2:], mode='bilinear', align_corners=False)
         decoded = u.up128(torch.cat((up,mid[:,:,-1]),1))
         skip = full[:,:,-1] * (1+u.history(seq[:,HISTORY]).squeeze(2).tanh())
@@ -142,11 +170,11 @@ def evaluate(net, ds, role, ref, arm, threshold=None):
     return pd.DataFrame(rows, columns=['event','date','arm','tp','fp','fn'])
 
 
-def fit(ds, ref, checkpoint, out, device, width):
+def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
     torch.manual_seed(SEED)
-    arm = f'width{width}'
+    arm = arm or f'width{width}'
     out.mkdir(exist_ok=True)
-    net = JointModel(checkpoint,width).to(device)
+    net = JointModel(checkpoint, width, **options).to(device)
     print(arm, 'trainable parameters', sum(p.numel() for p in net.parameters()), flush=True)
     opt = torch.optim.AdamW([{'params':net.vit.parameters(),'lr':1.e-5},
                              {'params':net.unet.parameters(),'lr':1.e-4},
@@ -188,18 +216,38 @@ def fit(ds, ref, checkpoint, out, device, width):
             opt.step()
             running += loss.item()
             if step in (1,10) or step%100==0:
-                print('epoch',epoch,'step',step,'/ 1408 | mean loss',round(running/step,4),flush=True)
+                print(arm,'epoch',epoch,'step',step,'/ 1408 | mean loss',round(running/step,4),flush=True)
         score,cut = evaluate(net,ds['val'],'val',ref,arm)
         history.append(dict(epoch=epoch,macro=score,threshold=cut))
         if score>best:
             best = score
             best_state = {k:v.detach().cpu().clone() for k,v in net.state_dict().items()}
         save(dict(model=net.state_dict(),opt=opt.state_dict(),history=history,best_state=best_state),out/'last.pt')
-        print('validation',history[-1],flush=True)
+        print(arm,'validation',history[-1],flush=True)
         (out/'history.json').write_text(json.dumps(history,indent=2))
     selected = max(history,key=lambda h:h['macro'])
     save(dict(model=best_state, **selected), out/'best.pt')
     return selected
+
+
+def archived_width32(folder, role, cnn):
+    """Use the previously scored width32 baseline on exactly the same event-days."""
+    previous = pd.read_csv(folder/f'{role}_frames.csv', dtype={'event': str})
+    key = ['event', 'date']
+    cols = ['tp', 'fp', 'fn']
+    reference = cnn.set_index(key, verify_integrity=True)[cols].sort_index()
+    parts = []
+    for arm in ('CNN_AFBA', 'width32', 'width32_at_CNN_area'):
+        data = previous[previous.arm.eq(arm)].set_index(key, verify_integrity=True)[cols].sort_index()
+        pd.testing.assert_index_equal(data.index, reference.index)
+        np.testing.assert_array_equal(data.tp + data.fn, reference.tp + reference.fn)
+        if arm == 'CNN_AFBA':
+            pd.testing.assert_frame_equal(data, reference)
+            continue
+        if arm.endswith('_at_CNN_area'):
+            np.testing.assert_array_equal(data.tp + data.fp, reference.tp + reference.fp)
+        parts.append(data.reset_index().assign(arm='A_' + arm))
+    return parts
 
 
 def run(args):
@@ -229,28 +277,47 @@ def run(args):
     spec = dict(seed=SEED, epochs=EPOCHS, widths=[16,32], source=config, script_sha256=digest(Path(__file__)),
                 norm_sha256=digest(cache/'norm.npz'), manifests={name:digest(ref/f'{name}_windows.csv')
                 for name in ('training','val','test')})
+    baseline = args.depth_baseline
+    winners = {}
+    models = {f'width{width}': dict(width=width) for width in spec['widths']}
+    if baseline is not None:
+        previous = json.loads((baseline/'config.json').read_text())
+        for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
+            if previous[field] != spec[field]:
+                raise ValueError(f'Incompatible width32 baseline: {field}')
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, spec['script_sha256']):
+            raise ValueError('Unrecognized width32 training script')
+        selection = json.loads((baseline/'selection.json').read_text())
+        winners['A_width32'] = selection['arms']['width32']
+        models = DEPTH_ARMS
+        spec.pop('widths')
+        spec.update(models=models, baseline=str(baseline.resolve()), baseline_choice=winners['A_width32'])
     record = out/'config.json'
-    if record.exists() and json.loads(record.read_text()) != spec:
-        raise ValueError('Resume configuration differs. Choose a new output directory.')
-    record.write_text(json.dumps(spec,indent=2))
+    if record.exists():
+        saved = json.loads(record.read_text())
+        if baseline is None and saved['script_sha256'] == ORIGINAL_WIDTH_SCRIPT:
+            saved['script_sha256'] = spec['script_sha256']
+        if saved != spec:
+            raise ValueError('Resume configuration differs. Choose a new output directory.')
+    else:
+        record.write_text(json.dumps(spec,indent=2))
     ds = {role:Samples(windows[role],cache,prep/'cache',args.device) for role in roles}
     if args.device=='cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable. Run inside a GPU allocation.')
     print('Device',torch.cuda.get_device_name(0) if args.device=='cuda' else args.device,
           '| train 102/1408, val 13/226, official 24/730',flush=True)
-    winners = {}
-    for width in spec['widths']:
-        arm = f'width{width}'
-        winners[arm] = fit(ds,ref,clean/'best.pt',out/arm,args.device,width)
+    for arm, options in models.items():
+        winners[arm] = fit(ds, ref, clean/'best.pt', out/arm, args.device, arm=arm, **options)
     chosen = max(winners,key=lambda arm:winners[arm]['macro'])
     (out/'selection.json').write_text(json.dumps(dict(selected_by_validation=chosen,arms=winners),indent=2))
     for role in ('val','test'):
         base = pd.read_csv(ref/f'{role}_frames.csv',dtype={'event':str})
         frames = [base[base.arm.eq('boundary_afba')].assign(arm='CNN_AFBA')]
-        for width in spec['widths']:
-            arm = f'width{width}'
+        if baseline is not None:
+            frames.extend(archived_width32(baseline, role, frames[0]))
+        for arm, options in models.items():
             ck = torch.load(out/arm/'best.pt',map_location='cpu',weights_only=True)
-            net = JointModel(clean/'best.pt',width)
+            net = JointModel(clean/'best.pt', **options)
             net.load_state_dict(ck['model'])
             frames.append(evaluate(net.to(args.device),ds[role],role,ref,arm,ck['threshold']))
             del net
@@ -266,6 +333,7 @@ if __name__=='__main__':
     parser.add_argument('--vit-cache',type=Path)
     parser.add_argument('--clean',type=Path)
     parser.add_argument('--prep',type=Path)
+    parser.add_argument('--depth-baseline', type=Path, help='Completed widths run for the fixed-width depth experiment')
     args = parser.parse_args()
     args.output.mkdir(parents=True,exist_ok=True)
     with (args.output/'run.lock').open('a') as lock:
