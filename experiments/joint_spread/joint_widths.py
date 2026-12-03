@@ -24,6 +24,7 @@ SEED = 4211
 EPOCHS = 20
 # Compatible with the original two-width run before depth variants were added.
 ORIGINAL_WIDTH_SCRIPT = 'a9a02de1c538cd70ddf95e023a4bcd7b50ccbc31981ae62a4435514ed8448c46'
+PREVIOUS_DEPTH_SCRIPT = '042411c5f5708976a69e9aa304dfb83de1a11a01c4285ac34e002650a6990bc3'
 DEPTH_ARMS = {
     'B_double_conv': dict(width=32, double_conv=True),
     'C_extra_scale': dict(width=32, extra_scale=True),
@@ -47,13 +48,63 @@ class SpreadPyramid(nn.Module):
         self.out = nn.Conv2d(width, 1, 1)
 
 
+class ReferenceSpread3D(nn.Module):
+    """Zhao TS-SatFire U-Net-3D scales and strides, with a gated first skip.
+
+    See zhaoyutim/TS-SatFire at da75732, spatial_models/unet.py.
+    Four time slots survive every transition. Only the final logits are averaged.
+    """
+    def __init__(self):
+        super().__init__()
+        stride = (1, 2, 2)
+
+        def down(i, o, step=stride):
+            return nn.Sequential(nn.Conv3d(i, o, 3, stride=step, padding=1),
+                                 nn.InstanceNorm3d(o), nn.PReLU())
+
+        def up(i, o, final=False):
+            layer = nn.ConvTranspose3d(i, o, 3, stride=stride, padding=1,
+                                       output_padding=(0, 1, 1))
+            return layer if final else nn.Sequential(layer, nn.InstanceNorm3d(o), nn.PReLU())
+
+        self.down128 = down(len(ENV), 64)
+        self.down64 = down(64, 128)
+        self.down32 = down(128, 256)
+        self.down16 = down(256, 512)
+        self.bottom = down(512, 1024, 1)
+        self.up32 = up(1536, 256)
+        self.up64 = up(512, 128)
+        self.up128 = up(256, 64)
+        self.up256 = up(128, 2, final=True)
+        # Match the first skip's spatial stride. Start with unit gain for every day.
+        self.history = nn.Sequential(down(len(HISTORY), 32), nn.Conv3d(32, 64, 1))
+        nn.init.zeros_(self.history[-1].weight)
+        nn.init.zeros_(self.history[-1].bias)
+
+    def forward(self, seq, video):
+        a = self.down128(seq[:, ENV])
+        b = self.down64(a) + video
+        c = self.down32(b)
+        d = self.down16(c)
+        x = self.up32(torch.cat((d, self.bottom(d)), 1))
+        x = self.up64(torch.cat((c, x), 1))
+        x = self.up128(torch.cat((b, x), 1))
+        skip = a * (1 + self.history(seq[:, HISTORY]).tanh())
+        logits = self.up256(torch.cat((skip, x), 1)).mean(2)
+        # sigmoid(fire - background) equals the two-class softmax fire probability.
+        return logits[:, 1] - logits[:, 0]
+
+
 class JointModel(nn.Module):
-    def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False):
+    def __init__(self, vit_checkpoint, width, double_conv=False, extra_scale=False, reference3d=False):
         super().__init__()
         self.vit = NightViT()
         self.vit.load_state_dict(torch.load(vit_checkpoint, map_location='cpu', weights_only=True)['model'])
-        self.unet = SpreadPyramid(width)
-        self.image_projection = nn.Conv2d(64, 4*width, 1)
+        self.reference3d = reference3d
+        if reference3d and (width != 64 or double_conv or extra_scale):
+            raise ValueError('Reference 3D uses the fixed 64/128/256/512/1024 schedule')
+        self.unet = ReferenceSpread3D() if reference3d else SpreadPyramid(width)
+        self.image_projection = nn.Conv3d(64, 128, 1) if reference3d else nn.Conv2d(64, 4*width, 1)
         nn.init.normal_(self.image_projection.weight, std=.001)
         nn.init.zeros_(self.image_projection.bias)
 
@@ -83,8 +134,22 @@ class JointModel(nn.Module):
         z = (z+self.vit.position+self.vit.day)*valid.unsqueeze(-1)
         for block in self.vit.blocks:
             z = block(z, valid)
-        z = z[:, -1].permute(0,3,1,2)
         seq = local.reshape(1,4,21,height,width).transpose(1,2)
+        if self.reference3d:
+            # Two streams of 32 features per day, N,C,T,H,W = 1,64,4,64,64.
+            video = z.permute(0,4,1,2,3).flatten(0,1).unsqueeze(0)
+            spread = self.unet(seq, self.image_projection(video))
+        z = z[:, -1].permute(0,3,1,2)
+        if not self.reference3d:
+            spread = self.decode_2d(seq, z, height, width)
+        aux = []
+        if auxiliary:
+            hi = F.interpolate(z, size=(height,width), mode='bilinear', align_corners=False)
+            inputs = torch.cat((hi,images[:,-1]),1)
+            aux = [head(inputs[j:j+1])[:,0] for j,head in enumerate(self.vit.heads)]
+        return spread, aux
+
+    def decode_2d(self, seq, z, height, width):
         u = self.unet
         full = u.full(seq[:, ENV])
         mid = u.mid(F.avg_pool3d(full, (1,2,2)))
@@ -98,13 +163,7 @@ class JointModel(nn.Module):
         decoded = u.up128(torch.cat((up,mid[:,:,-1]),1))
         skip = full[:,:,-1] * (1+u.history(seq[:,HISTORY]).squeeze(2).tanh())
         up = F.interpolate(decoded, size=(height,width), mode='bilinear', align_corners=False)
-        spread = u.out(u.up256(torch.cat((up,skip),1)))[:,0]
-        aux = []
-        if auxiliary:
-            hi = F.interpolate(z, size=(height,width), mode='bilinear', align_corners=False)
-            inputs = torch.cat((hi,images[:,-1]),1)
-            aux = [head(inputs[j:j+1])[:,0] for j,head in enumerate(self.vit.heads)]
-        return spread, aux
+        return u.out(u.up256(torch.cat((up,skip),1)))[:,0]
 
 
 class Samples(Forecasts):
@@ -182,11 +241,12 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
     history = []
     best_state = None
     if (out/'last.pt').exists():
-        ck = torch.load(out/'last.pt', map_location=device, weights_only=True)
+        ck = torch.load(out/'last.pt', map_location='cpu', weights_only=True)
         history = ck['history']
         best_state = ck['best_state']
         net.load_state_dict(ck['model'])
         opt.load_state_dict(ck['opt'])
+        del ck
     best = max((h['macro'] for h in history),default=-1.)
     for epoch in range(len(history)+1,EPOCHS+1):
         net.train()
@@ -214,6 +274,9 @@ def fit(ds, ref, checkpoint, out, device, width, *, arm=None, **options):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
             opt.step()
+            if step == 1 and device == 'cuda' and net.reference3d:
+                print('Peak allocated GPU memory so far (GiB):',
+                      round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
             running += loss.item()
             if step in (1,10) or step%100==0:
                 print(arm,'epoch',epoch,'step',step,'/ 1408 | mean loss',round(running/step,4),flush=True)
@@ -285,17 +348,18 @@ def run(args):
         for field in ('seed', 'epochs', 'widths', 'source', 'norm_sha256', 'manifests'):
             if previous[field] != spec[field]:
                 raise ValueError(f'Incompatible width32 baseline: {field}')
-        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, spec['script_sha256']):
+        if previous['script_sha256'] not in (ORIGINAL_WIDTH_SCRIPT, PREVIOUS_DEPTH_SCRIPT, spec['script_sha256']):
             raise ValueError('Unrecognized width32 training script')
         selection = json.loads((baseline/'selection.json').read_text())
         winners['A_width32'] = selection['arms']['width32']
-        models = DEPTH_ARMS
+        models = ({'E_ref3d': dict(width=64, reference3d=True)} if args.reference3d else DEPTH_ARMS)
         spec.pop('widths')
         spec.update(models=models, baseline=str(baseline.resolve()), baseline_choice=winners['A_width32'])
     record = out/'config.json'
     if record.exists():
         saved = json.loads(record.read_text())
-        if baseline is None and saved['script_sha256'] == ORIGINAL_WIDTH_SCRIPT:
+        if ((baseline is None and saved['script_sha256'] == ORIGINAL_WIDTH_SCRIPT)
+                or (not args.reference3d and saved['script_sha256'] == PREVIOUS_DEPTH_SCRIPT)):
             saved['script_sha256'] = spec['script_sha256']
         if saved != spec:
             raise ValueError('Resume configuration differs. Choose a new output directory.')
@@ -334,7 +398,10 @@ if __name__=='__main__':
     parser.add_argument('--clean',type=Path)
     parser.add_argument('--prep',type=Path)
     parser.add_argument('--depth-baseline', type=Path, help='Completed widths run for the fixed-width depth experiment')
+    parser.add_argument('--reference3d', action='store_true', help='Train only the full 3D reference-scale joint model')
     args = parser.parse_args()
+    if args.reference3d and args.depth_baseline is None:
+        parser.error('--reference3d requires --depth-baseline pointing to the completed widths run')
     args.output.mkdir(parents=True,exist_ok=True)
     with (args.output/'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

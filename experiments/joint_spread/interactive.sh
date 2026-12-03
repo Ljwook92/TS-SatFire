@@ -3,10 +3,15 @@ set -euo pipefail
 root=${SATFIRE_ROOT:-/home/$USER/data/SatFire}
 clean=${SATFIRE_CLEAN:-$root/spacetime_vit_runs/ts4-clean-Knkivi}
 args=(--clean "$clean")
-if [[ ${1:-} == --depth ]]; then
+if [[ ${1:-} == --depth || ${1:-} == --reference3d ]]; then
     baseline=${2:?Pass the completed ts4-joint-widths directory}
     ref=$(dirname "${baseline%/}")
-    out=${3:-$(mktemp -d "$ref/ts4-joint-depths-XXXXXX")}
+    tag=depths
+    if [[ $1 == --reference3d ]]; then
+        tag=ref3d
+        args+=(--reference3d)
+    fi
+    out=${3:-$(mktemp -d "$ref/ts4-joint-$tag-XXXXXX")}
     args+=(--depth-baseline "$baseline")
 else
     ref=${1:-$clean/nextday-afba-qkM1L1}
