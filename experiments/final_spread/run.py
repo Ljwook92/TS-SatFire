@@ -1,4 +1,4 @@
-"""ViT with a boundary-gated spread U-Net. Compare three temporal reductions per input length."""
+"""ViT with a boundary-gated spread U-Net. Compare sum and V3 spatial fusion at fixed temporal aggregation."""
 
 from copy import deepcopy
 import argparse
@@ -15,6 +15,7 @@ from network import (
     FireViT,
     SpreadUNet,
     TEMPORAL_MODES,
+    FUSION_MODES,
     boundary_loss,
     segmentation_loss,
     detection_loss,
@@ -163,8 +164,14 @@ def evaluate(model, data, device, task, cut=0.5):
 
 def fit(model, train, val, device, stage, folder, epochs):
     folder.mkdir(exist_ok=True, parents=True)
-    mode = getattr(model, "temporal_mode", "vit")
+    mode = getattr(model, "fusion", "vit")
     model.to(device)
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    print(
+        f"TS{train.ts} {mode} trainable parameters",
+        sum(p.numel() for p in model.parameters() if p.requires_grad),
+    )
     params = (
         model.parameters()
         if stage == "vit"
@@ -185,7 +192,12 @@ def fit(model, train, val, device, stage, folder, epochs):
     last = folder / "last.pt"
     if last.exists():
         ck = load(last)
-        if ck["ts"] != train.ts or ck["stage"] != stage or ck["mode"] != mode:
+        if (
+            ck["ts"] != train.ts
+            or ck["stage"] != stage
+            or ck["mode"] != mode
+            or ck["temporal"] != getattr(model, "temporal_mode", None)
+        ):
             raise ValueError("Checkpoint mismatch")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
@@ -205,10 +217,18 @@ def fit(model, train, val, device, stage, folder, epochs):
         else:
             score, cut = evaluate(model, val, device, "spread", None)
         row = dict(epoch=epoch, loss=loss, macro_iou=score, threshold=cut)
+        if device == "cuda":
+            row["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
+            row["peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2**30
         if score > max([q["macro_iou"] for q in history], default=-1):
             save(
                 dict(
-                    model=model.state_dict(), ts=train.ts, stage=stage, mode=mode, **row
+                    model=model.state_dict(),
+                    ts=train.ts,
+                    stage=stage,
+                    mode=mode,
+                    temporal=getattr(model, "temporal_mode", None),
+                    **row,
                 ),
                 folder / "best.pt",
             )
@@ -220,6 +240,7 @@ def fit(model, train, val, device, stage, folder, epochs):
                 ts=train.ts,
                 stage=stage,
                 mode=mode,
+                temporal=getattr(model, "temporal_mode", None),
                 history=history,
             ),
             last,
@@ -229,6 +250,8 @@ def fit(model, train, val, device, stage, folder, epochs):
     best = load(folder / "best.pt")
     if (best["ts"], best["stage"], best["mode"]) != (train.ts, stage, mode):
         raise ValueError("Best checkpoint mismatch")
+    if best["temporal"] != getattr(model, "temporal_mode", None):
+        raise ValueError("Temporal aggregation mismatch")
     model.load_state_dict(best["model"])
     return {k: v for k, v in best.items() if k != "model"}
 
@@ -244,13 +267,13 @@ def summarize(f):
     )
 
 
-def report(frames, common, out):
+def report(frames, common, out, split="test"):
     tables = []
     for (ts, task), group in frames.groupby(["ts", "task"]):
-        if set(group["mode"]) != set(TEMPORAL_MODES):
+        if set(group["mode"]) != set(FUSION_MODES):
             raise ValueError(f"Missing method for TS{ts} {task}")
         reference = None
-        for mode in TEMPORAL_MODES:
+        for mode in FUSION_MODES:
             g = group[group["mode"] == mode]
             keys = g.set_index(["event", "date"], verify_integrity=True).sort_index()
             truth = keys.tp + keys.fn
@@ -280,11 +303,11 @@ def report(frames, common, out):
                         )
                     )
     summary = pd.DataFrame(tables)
-    summary.to_csv(out / "test_summary.csv", index=False)
+    summary.to_csv(out / f"{split}_summary.csv", index=False)
     compare = summary[summary.task == "spread"].copy()
     keys = ["ts", "scope", "cohort"]
     metrics = ["macro_iou", "macro_f1", "fp", "fn"]
-    baseline = compare[compare["mode"] == "mean"][keys + metrics]
+    baseline = compare[compare["mode"] == "sum"][keys + metrics]
     compare = compare.merge(
         baseline, on=keys, suffixes=("", "_baseline"), validate="many_to_one"
     )
@@ -294,9 +317,41 @@ def report(frames, common, out):
             compare["delta_" + metric + "_pp"] = 100 * delta
         else:
             compare["delta_" + metric] = delta
-    compare.to_csv(out / "comparison.csv", index=False)
+    filename = "comparison.csv" if split == "test" else "validation_comparison.csv"
+    compare.to_csv(out / filename, index=False)
+    print(split, "differences relative to sum")
     print(compare.to_string(index=False))
     return summary
+
+
+def probe(w, args, out):
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir=out) as tmp:
+        root = Path(tmp)
+        for ts in args.ts:
+            example = w[
+                (w.ts == 6) & (w.role == "train") & (w.nan_zero_positives > 0)
+            ].iloc[0]
+            row = w[
+                (w.ts == ts)
+                & (w.event == example.event)
+                & (w.target_index == example.target_index)
+            ]
+            d.build_event(row.iloc[0].event, root, int(row.iloc[0].target_index) + 1)
+            sample = d.Samples(row, root, d.normalization(row, root), ts)
+            for mode in FUSION_MODES:
+                torch.manual_seed(SEED)
+                model = SpreadUNet(FireViT(ts), args.temporal, mode).cuda()
+                opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+                torch.cuda.reset_peak_memory_stats()
+                loss = train_epoch(model, sample, opt, "cuda", 1, "spread")
+                print(
+                    f"TS{ts} {mode} probe loss={loss:.4f}, peak allocated={torch.cuda.max_memory_allocated()/2**30:.2f} GiB, reserved={torch.cuda.max_memory_reserved()/2**30:.2f} GiB"
+                )
+                del opt, model
+                torch.cuda.empty_cache()
+    print("GPU probe passed. Temporary weights discarded.")
 
 
 def main():
@@ -305,18 +360,24 @@ def main():
         parser.add_argument("--" + k, type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--vit-epochs", type=int, default=30)
-    parser.add_argument(
-        "--ts", type=int, choices=(2, 4, 6), nargs="+", default=[2, 4, 6]
-    )
+    parser.add_argument("--ts", type=int, choices=(2, 4, 6), nargs="+", default=[4])
+    parser.add_argument("--temporal", choices=TEMPORAL_MODES, default="mean")
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Run one real training step per fusion mode in a temporary cache and exit.",
+    )
     args = parser.parse_args()
     if len(set(args.ts)) != len(args.ts):
         raise ValueError("Choose each length at most once")
     print(
         "Lengths",
         args.ts,
+        "temporal",
+        args.temporal,
         "modes",
-        TEMPORAL_MODES,
+        FUSION_MODES,
         "ViT epochs",
         args.vit_epochs,
         "joint epochs",
@@ -350,6 +411,19 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("Run on a CUDA GPU node")
     device = "cuda"
+    print(
+        "GPU",
+        torch.cuda.get_device_name(),
+        "PyTorch",
+        torch.__version__,
+        "CUDA",
+        torch.version.cuda,
+    )
+    # Exercise the installed CUDA kernels before building the full raster cache.
+    torch.ones(1, device=device).add_(1).item()
+    if args.probe:
+        probe(w, args, out)
+        return
     files = [
         args.clean / "split.csv",
         args.assets / "boundary_gpu/assets/windows.csv.gz",
@@ -361,7 +435,8 @@ def main():
     cfg = dict(
         seed=SEED,
         lengths=args.ts,
-        modes=list(TEMPORAL_MODES),
+        modes=list(FUSION_MODES),
+        temporal=args.temporal,
         epochs=args.epochs,
         vit_epochs=args.vit_epochs,
         paths={k: str(getattr(args, k).resolve()) for k in ["raw", "clean", "assets"]},
@@ -396,6 +471,7 @@ def main():
             print("Cached", e, flush=True)
         (cache / "complete").touch()
     choices = []
+    validation = []
     for ts in args.ts:
         folder = out / f"ts{ts}"
         folder.mkdir(exist_ok=True)
@@ -412,7 +488,7 @@ def main():
         vit = FireViT(ts)
         fit(vit, train, val, device, "vit", folder / "vit", args.vit_epochs)
         vit.cpu()
-        # Compare TS on identical validation dates with thresholds locked from validation.
+        # For a single TS, rank using its full validation set. Match dates across different TS.
         common_val = va.merge(
             w[(w.ts == 6) & (w.role == "val")][["event", "target_date"]],
             on=["event", "target_date"],
@@ -420,30 +496,45 @@ def main():
         )
         if len(common_val) != 200:
             raise ValueError("Unexpected shared validation dates")
-        for mode in TEMPORAL_MODES:
+        for mode in FUSION_MODES:
             # A fresh copy prevents the previous joint fit from updating the next arm.
             torch.manual_seed(SEED)
-            model = SpreadUNet(deepcopy(vit), temporal_mode=mode)
+            model = SpreadUNet(deepcopy(vit), temporal_mode=args.temporal, fusion=mode)
             arm = folder / mode
             choice = fit(model, train, val, device, "spread", arm, args.epochs)
             vf = evaluate(
                 model,
-                d.Samples(common_val, cache, stats, ts),
+                val,
                 device,
                 "spread",
                 choice["threshold"],
             )
-            vf.to_csv(arm / "common_validation.csv", index=False)
-            choice["common_val_iou"] = float(summarize(vf)["macro_iou"])
+            vf.to_csv(arm / "validation.csv", index=False)
+            validation.append(vf.assign(ts=ts, mode=mode))
+            cv = vf.merge(
+                common_val[["event", "target_date"]].rename(
+                    columns={"target_date": "date"}
+                ),
+                on=["event", "date"],
+                validate="one_to_one",
+            )
+            if len(cv) != 200:
+                raise ValueError("Missing common validation dates")
+            choice["common_val_iou"] = float(summarize(cv)["macro_iou"])
+            choice["selection_iou"] = (
+                choice["macro_iou"] if len(args.ts) == 1 else choice["common_val_iou"]
+            )
             choices.append(choice)
             del model
         del vit
+    val_keys = pd.MultiIndex.from_frame(cv[["event", "date"]])
+    report(pd.concat(validation, ignore_index=True), val_keys, out, "validation")
     # Freeze every decision before measuring any test score.
     (out / "selection.json").write_text(
         json.dumps(
             dict(
                 validation=choices,
-                selected=max(choices, key=lambda x: x["common_val_iou"]),
+                selected=max(choices, key=lambda x: x["selection_iou"]),
             ),
             indent=2,
         )
@@ -455,9 +546,14 @@ def main():
         stats = np.load(folder / "stats.npy")
         mode = choice["mode"]
         arm = folder / mode
-        model = SpreadUNet(FireViT(ts), temporal_mode=mode)
+        model = SpreadUNet(FireViT(ts), temporal_mode=args.temporal, fusion=mode)
         ck = load(arm / "best.pt")
-        if (ck["ts"], ck["mode"], ck["epoch"], ck["threshold"]) != (
+        if ck["temporal"] != args.temporal or (
+            ck["ts"],
+            ck["mode"],
+            ck["epoch"],
+            ck["threshold"],
+        ) != (
             ts,
             mode,
             choice["epoch"],

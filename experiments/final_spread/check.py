@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import pandas as pd
 import inputs as d
-from network import FireViT, SpreadUNet, TEMPORAL_MODES
+from network import FireViT, SpreadUNet, FUSION_MODES
 from run import evaluate, fit, report, load
 
 
@@ -52,9 +52,10 @@ def main():
             assert not np.any(sample["new"] & ~sample["eligible"])
             vit = FireViT(ts)
             fit(vit, train, val, "cpu", "vit", root / f"v{ts}", 1)
-            for mode in TEMPORAL_MODES:
+            temporal = {2: "mean_last", 4: "mean", 6: "mean_last_previous"}[ts]
+            for mode in FUSION_MODES:
                 torch.manual_seed(4211)
-                model = SpreadUNet(deepcopy(vit), mode)
+                model = SpreadUNet(deepcopy(vit), temporal, mode)
                 arm = root / f"s{ts}-{mode}"
                 features = (
                     torch.arange(ts, dtype=torch.float32)
@@ -62,27 +63,40 @@ def main():
                     .expand(1, 128, ts, 2, 2)
                 )
                 assert torch.equal(model.aggregate_time(features), features.mean(2))
-                if mode == "mean":
-                    initial = deepcopy(model.state_dict())
-                else:
-                    assert all(
-                        torch.equal(model.state_dict()[k], v)
-                        for k, v in initial.items()
-                    )
-                    probe = deepcopy(model)
-                    with torch.no_grad():
-                        probe.temporal_projection.weight.zero_()
-                        torch.nn.init.eye_(
-                            probe.temporal_projection.weight[:, -128:, 0, 0]
+                with torch.no_grad():
+                    args = [
+                        torch.as_tensor(sample[k])[None] for k in ("v", "valid", "u")
+                    ]
+                    pred = model(*args)[1]
+                    if mode == "sum":
+                        initial = deepcopy(model.state_dict())
+                        baseline = pred.clone()
+                        params = sum(p.numel() for p in model.parameters())
+                    else:
+                        assert all(
+                            torch.equal(model.state_dict()[k], v)
+                            for k, v in initial.items()
                         )
-                        index = -1 if mode == "mean_last" else -2
-                        assert torch.equal(
-                            probe.aggregate_time(features), features[:, :, index]
+                        assert (
+                            sum(p.numel() for p in model.parameters()) == params + 257
                         )
-                    del probe
+                        assert torch.equal(pred, baseline)
+                        deep = torch.randn(1, 128, 2, 2)
+                        vit_map = torch.randn_like(deep)
+                        probe = deepcopy(model)
+                        probe.fusion_gate.weight[0, 0] = 1
+                        w = 2 * deep[:, :1].sigmoid()
+                        torch.testing.assert_close(
+                            probe.fuse(deep, vit_map), (2 - w) * deep + w * vit_map
+                        )
+                        del probe
                 choice = fit(model, train, val, "cpu", "spread", arm, 1)
                 assert choice["mode"] == mode
-                if mode != "mean":
+                if mode == "spatial_gate":
+                    grad = model.fusion_gate.weight.grad
+                    assert grad.isfinite().all() and grad.norm() > 0
+                    assert model.fusion_gate.weight.norm() > 0
+                if temporal != "mean":
                     grad = model.temporal_projection.weight.grad
                     assert grad.isfinite().all() and grad[:, 128:].norm() > 0
                 for layer in [
@@ -97,7 +111,7 @@ def main():
                     assert (
                         grad is not None and grad.isfinite().all() and grad.norm() > 0
                     )
-                restored = SpreadUNet(FireViT(ts), mode)
+                restored = SpreadUNet(FireViT(ts), temporal, mode)
                 restored.load_state_dict(load(arm / "best.pt")["model"])
                 f = evaluate(restored, test, "cpu", "spread", choice["threshold"])
                 frames.append(f.assign(ts=ts, mode=mode))
@@ -111,11 +125,11 @@ def main():
             print(f"TS{ts} checkpoints, gradients and aligned dates passed")
         common = pd.MultiIndex.from_frame(f[["event", "date"]])
         table = report(pd.concat(frames), common, root)
-        assert len(table) == 54
+        assert len(table) == 36
         comparison = pd.read_csv(root / "comparison.csv")
-        assert len(comparison) == 36
+        assert len(comparison) == 24
         assert (
-            (comparison[comparison["mode"] == "mean"].filter(like="delta_") == 0)
+            (comparison[comparison["mode"] == "sum"].filter(like="delta_") == 0)
             .all()
             .all()
         )

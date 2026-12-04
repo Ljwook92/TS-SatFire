@@ -8,9 +8,14 @@ raw=${TS_SATFIRE_ROOT:-$root/ts-satfire}
 assets=${SATFIRE_EXPERIMENTS:-$here/..}
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 mkdir -p "$root/spacetime_vit_runs"
-out=${TEMPORAL_RUN:-$(mktemp -d "$root/spacetime_vit_runs/final-temporal-XXXXXX")}
+out=${FUSION_RUN:-$(mktemp -d "$root/spacetime_vit_runs/final-fusion-XXXXXX")}
 mkdir -p "$out"
 echo "Output: $out"
+echo "Resume with FUSION_RUN=$out and the same arguments."
+if [[ -e "$out/config.json" && ! -f "$out/code/run.py" ]]; then
+    echo "Existing run has no code snapshot. Use a fresh directory."
+    exit 1
+fi
 exec 9>"$out/run.lock"
 flock -n 9 || { echo "The output directory is already in use"; exit 1; }
 mkdir -p "$out/code"
