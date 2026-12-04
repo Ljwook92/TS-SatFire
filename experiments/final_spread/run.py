@@ -40,6 +40,8 @@ def load(path):
 
 
 def loader(data, epoch=0):
+    if epoch and hasattr(data, "batch_plan"):
+        return DataLoader(data, batch_sampler=data.batch_plan(epoch), num_workers=0)
     # Shuffle events, then retain day order to reuse overlapping daily rasters.
     groups = {}
     for i, row in enumerate(data.rows):
@@ -85,7 +87,7 @@ def train_epoch(model, data, opt, device, epoch, stage):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
-        total += loss.item()
+        total += loss.item() * len(x["v"])
     return total / len(data)
 
 
@@ -164,7 +166,7 @@ def evaluate(model, data, device, task, cut=0.5):
 
 def fit(model, train, val, device, stage, folder, epochs):
     folder.mkdir(exist_ok=True, parents=True)
-    mode = getattr(model, "fusion", "vit")
+    mode = getattr(model, "experiment_arm", getattr(model, "fusion", "vit"))
     model.to(device)
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()

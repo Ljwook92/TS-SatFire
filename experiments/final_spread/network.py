@@ -172,7 +172,7 @@ class Encoder(nn.Module):
         full = self.full(seq)
         mid = self.mid(F.avg_pool3d(full, (1, 2, 2)))
         deep = self.deep(F.avg_pool3d(mid, (1, 2, 2)))
-        H = self.history(seq[:, -3:]).squeeze(2)
+        H = self.history(seq[:, -self.history[0][0].in_channels :]).squeeze(2)
         S = full[:, :, -1]
         return deep, mid[:, :, -1], S * (1 + H.tanh())
 
@@ -234,7 +234,8 @@ class SpreadUNet(nn.Module):
 
     def forward(self, v, valid, u):
         if (
-            u.shape[:3] != (v.shape[0], self.vit.length, 24)
+            u.shape[:3]
+            != (v.shape[0], self.vit.length, self.encoder.full[0].in_channels)
             or v.shape[2] != self.vit.length
         ):
             raise ValueError("Unaligned AF/BA and spread inputs")
