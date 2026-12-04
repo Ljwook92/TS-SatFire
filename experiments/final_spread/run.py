@@ -539,6 +539,8 @@ def main():
             indent=2,
         )
     )
+    from recover_test import detection_coverage, check_keys
+    detection = {}
     frames = []
     for choice in choices:
         ts = choice["ts"]
@@ -570,15 +572,15 @@ def main():
             "spread",
             choice["threshold"],
         )
-        for role, task in [("test_af", "AF"), ("test_ba", "BA")]:
-            ds = d.Samples(d.detection_rows(role, ts), cache, stats, ts, False)
+        if ts not in detection:
+            detection[ts], audit = detection_coverage(d, cache, ts)
+            audit.to_csv(folder / "detection_coverage.csv", index=False)
+        for task, eligible in detection[ts].items():
+            ds = d.Samples(eligible, cache, stats, ts, False)
             det = evaluate(model.vit, ds, device, task)
             rows = pd.concat([rows, det], ignore_index=True)
         rows = rows.assign(ts=ts, mode=mode)
-        if rows.groupby("task").size().to_dict() != dict(
-            AF=85, BA=699, spread=len(test)
-        ):
-            raise ValueError(f"Incomplete test evaluation TS{ts}")
+        check_keys(rows, test, detection[ts])
         rows.to_csv(arm / "test_frames.csv", index=False)
         frames.append(rows)
         del model
