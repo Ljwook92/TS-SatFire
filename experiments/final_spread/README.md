@@ -1,32 +1,53 @@
-# Aligned ViT and boundary-gated spread U-Net
+# Wind and aspect encoding in the final wildfire model
 
-Run from the TS-SatFire checkout on a CUDA compute node with the existing SatFire data and boundary-gpu-v1 environment.
+This branch isolates the direction features suggested in Wildfire V3. Its baseline is the aligned model at commit 9cf2eb7. Each run uses a single history length for the 13-predictor ViT, AF/BA outputs and boundary-gated spread U-Net. The default is TS4. All 34 predictors and three boundary values are represented.
+
+| Input | scalar | vectors |
+| --- | --- | --- |
+| Observed wind | Speed and direction | −speed × sin(θ), −speed × cos(θ) |
+| Aspect | Degrees | sin(θ), cos(θ) |
+| Forecast wind | Speed and stored direction | −speed × sin(θ), −speed × cos(θ) |
+| Daily U-Net channels | 24 | 25 |
+| TS4 trainable parameters | 642,947 | 643,811 |
+
+Angles are converted from degrees. The code converts native FirePred bands 4, 5, 11, 16 and 17 before bilinear reprojection. The other fields are shared, including nearest-neighbor land cover and the final B1–B3 channels. Missing or invalid values stay missing until train-only normalization. Calm wind gives two zeros even with missing direction.
+
+**Forecast convention.** FirePred band 17 includes negative angles. V3 masks negative angles. This implementation accepts forecast angles in [−180, 360] and wraps negatives before the same V3 transform. Observed direction and aspect use [0, 360]. The observed formula assumes meteorological wind from north clockwise. Forecast orientation and quadrant information remain unverified. Treat the forecast pair as an encoding of the stored angle. Do not interpret the pair as verified geographic velocities. Forecast issuance times are also unverified, so scores are retrospective.
+
+## Running on a single allocated GPU
+
+Run these commands from the root of a separate checkout. The existing SatFire environment, clean split, source data and tracked experiment assets are required. The launcher supports SATFIRE_ROOT, SATFIRE_PYTHON, TS_SATFIRE_ROOT, CLEAN_TS4_RUN and SATFIRE_EXPERIMENTS.
 
 ```bash
-bash experiments/final_spread/run.sh
+bash experiments/final_spread/run.sh --ts 4 --audit
+bash experiments/final_spread/run.sh --ts 4 --probe
+bash experiments/final_spread/run.sh --ts 4
 ```
 
-Each run prints a new output directory. To resume, set FINAL_RUN to that directory and repeat the command. The launcher preserves a source snapshot, saves optimizer state after each epoch and refuses concurrent writers. Use a new directory after changing code or inputs. Allow approximately 35 GiB for the shared daily raster cache. The launcher accepts SATFIRE_ROOT, SATFIRE_PYTHON, CLEAN_TS4_RUN, TS_SATFIRE_ROOT and SATFIRE_EXPERIMENTS overrides. The clean run provides the incident split only. The tracked date manifest supplies window keys and expected target counts. Boundary history, eligibility, loss groups and targets are rebuilt from the raw records. No old model weights or archived predictions are loaded.
+The probe runs one train, validation and test window in separate temporary experiment output, including concurrent updates for both arms. The probe's scores and weights are excluded from training. A full run creates a unique directory and prints its path. Use --ts 2 or --ts 6 for an independent aligned run.
 
-## One model family
+### Optional reuse of a V100 fusion run
 
-Each of TS 2, 4 and 6 starts with a new ViT. Both streams and the spread encoder use one list of consecutive dates per sample. AF/BA predict the last input day. The spread label is the next day's newly recorded fire. No target-day imagery enters the model. The input uses a 256 × 256 crop.
+Pass --source with the **training** directory of a compatible fusion run at d7697b1 or 3f8549d. This reads its completed scalar cache without writing there. Keep that source directory available throughout the run. A compatible finished ViT is copied only if its seed, history length, training schedule, input assets and normalization match. Otherwise this experiment trains one shared ViT locally. Never use a fusion run as DIRECTION_RUN.
 
-- The ViT receives eight day/night bands and D1–D5. The five spectral differences use the first input day as the reference. The BA stream uses running maxima within the window. The AF branch uses ordinary convolutional refinement.
-- The spread encoder receives all 19 FirePred variables, D6–D7 and the three boundary values. D6–D7 use the previous day's FIRMS reports. B1–B3 use cumulative records through the observation day, distance to the newest records and the new-record indicator. This prior state can carry information from before the window. No additional legacy CNN features enter the encoder.
-- The encoder averages deep features over time, adds the projected ViT features and uses the last-day skips with a full-resolution boundary gate. The last decoder also receives predicted AF and BA probabilities. The ViT projection starts at mean zero and standard deviation 0.001.
-- Forecast issue timestamps are unverified. Interpret scores as retrospective results with recorded boundaries available through the issue day.
+```bash
+SOURCE=/home/$USER/data/SatFire/spacetime_vit_runs/final-fusion-ZGiAjy
+bash experiments/final_spread/run.sh --ts 4 --source "$SOURCE" --probe
+bash experiments/final_spread/run.sh --ts 4 --source "$SOURCE"
+```
 
-## Training and reporting
+The parent prepares the shared disk cache once. With --source, only the six derived rasters per non-AF day are cached locally (1.5 MiB per day). Without --source, allow roughly 40 GiB of disk space. Both processes memory-map small groups of days and use batch size 1, zero loader workers and two CPU threads each. Per-arm peak process RSS and GPU peaks are logged. Monitor the scheduler's actual RAM usage on your node. Wall time depends on shared storage and GPU scheduling.
 
-Pretrain AF/BA on the same issue dates used for spread. Jointly fine-tune all weights for spread. Defaults are 30 pretraining and 20 joint epochs, batch size 1 and seed 4211. The ViT uses a fixed 0.5 detection cutoff. The validation event-macro spread IoU selects the checkpoint and cutoff separately for each length. Rank the three locked choices on 200 common validation dates before scoring test data. All final task scores use the joint checkpoint.
+Resume by setting DIRECTION_RUN to the printed full direction run directory and repeating the same command, including --source if used. Append --sequential if the two workers compete for resources. The launcher locks the output, compares source snapshots and saves model and optimizer after each completed epoch. A failed training branch blocks test evaluation. To test the CPU workflow on small real samples, run check.py with --raw, --clean and --assets.
+
+## Protocol and results
+
+Both arms use the same validation-selected ViT after 30 pretraining epochs, seed 4211, matched initial shared parameters, ordinary AF convolutional refinement, deep temporal mean, additive ViT fusion, B1–B3 boundary gating and the same 2D decoder. The added cosine channel has one new kernel per output channel. All model weights are fine-tuned independently for 20 epochs per arm. The arms see the same event order. Spatial fusion gating, mixed event batches and boundary velocity are excluded.
 
 | TS | Training | Validation | Spread test |
-|---:|---:|---:|---:|
-| 2 | 1615 | 252 | 792 |
-| 4 | 1408 | 226 | 730 |
-| 6 | 1208 | 200 | 668 |
+| --- | ---: | ---: | ---: |
+| 2 | 1,615 | 252 | 792 |
+| 4 | 1,408 | 226 | 730 |
+| 6 | 1,208 | 200 | 668 |
 
-The test summary contains event-macro IoU and F1. Each fire has equal weight after averaging its daily scores. Two empty masks score 1. Growth includes only days with positive spread targets. Native spread results use each length's eligible dates. Common6 results use the same 668 fire-date pairs. The independent detection benchmarks cover 85 AF and 699 BA observations using shared end dates. These reference labels cover different events from one another.
-
-Use selection.json for the validation choice, test_summary.csv for aggregated metrics, test_frames.csv for per-date counts and windows.csv for input dates. The check.py integration test exercises both training stages, saved states, evaluation and reporting on a small sample of real data. Its scores are only diagnostics.
+Validation event-macro IoU chooses each checkpoint and threshold. The choice across arms is locked in selection.json before test scoring. Read validation_comparison.csv and comparison.csv. The native rows cover all dates for the requested TS. The common6 rows restrict evaluation to matched TS6 dates. All includes empty targets. Growth requires at least one new fire pixel. Empty prediction and empty target score 1. Daily scores are averaged within each event, then equally across events. Deltas are vectors minus scalar, in percentage points for IoU and F1 and pixel counts for FP and FN. The paired check verifies matching event-date keys and positive counts. Test summaries also include AF and BA from each joint model. This is a single-seed comparison of the combined encoding change.

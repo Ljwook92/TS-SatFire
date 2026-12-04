@@ -178,7 +178,11 @@ class Encoder(nn.Module):
 
 
 class SpreadUNet(nn.Module):
-    def __init__(self, vit):
+    def __init__(self, vit, mode="scalar"):
+        if mode not in ("scalar", "vectors"):
+            raise ValueError(mode)
+        self.mode = mode
+        self.temporal_mode = "mean"
         super().__init__()
         self.vit = vit
         self.encoder = Encoder(vit.length)
@@ -189,9 +193,21 @@ class SpreadUNet(nn.Module):
         nn.init.normal_(self.projection.weight, std=0.001)
         nn.init.zeros_(self.projection.bias)
 
+        # Preserve all original parameters and the RNG sequence for shared layers.
+        # Aspect sine takes the original aspect slot. Only cosine needs a new kernel.
+        if mode == "vectors":
+            old = self.encoder.full[0]
+            wide = nn.Conv3d(25, 32, 3, padding=1)
+            with torch.no_grad():
+                wide.weight[:, :11].copy_(old.weight[:, :11])
+                wide.weight[:, 12:].copy_(old.weight[:, 11:])
+                wide.bias.copy_(old.bias)
+            self.encoder.full[0] = wide
+
     def forward(self, v, valid, u):
         if (
-            u.shape[:3] != (v.shape[0], self.vit.length, 24)
+            u.shape[:3]
+            != (v.shape[0], self.vit.length, self.encoder.full[0].in_channels)
             or v.shape[2] != self.vit.length
         ):
             raise ValueError("Unaligned AF/BA and spread inputs")

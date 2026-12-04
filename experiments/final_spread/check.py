@@ -1,86 +1,71 @@
-"""CPU integration check on disjoint real fires. No benchmark results are produced."""
+"""Check V3 signs, channel placement, shared initialization and the whole CPU smoke run."""
 
-import argparse
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import numpy as np
 import torch
-import pandas as pd
+from pathlib import Path
 import inputs as d
 from network import FireViT, SpreadUNet
-from run import evaluate, fit, report, load
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ["raw", "clean", "assets"]:
-        parser.add_argument("--" + name, type=Path, required=True)
-    a = parser.parse_args()
-    torch.set_num_threads(4)
-    torch.backends.mha.set_fastpath_enabled(False)
+def check():
+    angles = np.array([0, 90, 180, 270, 360, 359, 1, -1, 361, np.nan], dtype="f4")
+    z = d.direction_components(angles)
+    np.testing.assert_allclose(
+        z[:, :5], [[0, 1, 0, -1, 0], [1, 0, -1, 0, 1]], atol=1e-6
+    )
+    np.testing.assert_allclose(
+        d.wind_components(np.ones(10), angles), -z, equal_nan=True
+    )
+    assert np.isnan(z[:, 7:]).all() and np.linalg.norm(z[:, 5] - z[:, 6]) < 0.04
+    assert (d.wind_components(np.zeros(10), angles) == 0).all()
+    assert np.isnan(d.wind_components(-np.ones(10), angles)).all()
+    np.testing.assert_allclose(
+        d.forecast_components(np.ones(2), np.array([-30.0, -90.0])),
+        d.wind_components(np.ones(2), np.array([330.0, 270.0])),
+    )
+    assert np.isnan(d.forecast_components(np.ones(1), np.array([-9999.0]))).all()
     torch.manual_seed(4211)
-    w = d.setup(a.raw, a.clean, a.assets)
-    with TemporaryDirectory() as td:
-        root = Path(td)
-        examples = {}
-        for role in ["train", "val", "test_ba"]:
-            r = w[(w.ts == 6) & (w.role == role) & (w.nan_zero_positives > 0)].iloc[0]
-            d.build_event(r.event, root, r.target_index + 1)
-            examples[role] = w[
-                (w.event == r.event) & (w.target_index == r.target_index)
-            ]
-        af = d.detection_rows("test_af", 6).iloc[0]
-        d.build_event(af.event, root, af.target_index)
-        frames = []
-        for ts in (2, 4, 6):
-            rows = {role: r[r.ts == ts] for role, r in examples.items()}
-            stats = d.normalization(rows["train"], root)
-            train, val, test = [
-                d.Samples(rows[role], root, stats, ts)
-                for role in ["train", "val", "test_ba"]
-            ]
-            sample = train[0]
-            assert sample["v"].shape == (2, ts, 13, 256, 256) and sample["u"].shape == (
-                ts,
-                24,
-                256,
-                256,
-            )
-            assert sample["new"].sum() == rows["train"].iloc[0].nan_zero_positives
-            assert np.isfinite(sample["v"]).all() and np.isfinite(sample["u"]).all()
-            assert not np.any(sample["new"] & ~sample["eligible"])
-            vit = FireViT(ts)
-            fit(vit, train, val, "cpu", "vit", root / f"v{ts}", 1)
-            model = SpreadUNet(vit)
-            choice = fit(model, train, val, "cpu", "spread", root / f"s{ts}", 1)
-            for layer in [
-                model.projection,
-                model.vit.refine.project,
-                model.encoder.history[-1],
-                model.vit.heads[0][-1],
-                model.vit.heads[1][-1],
-                model.output,
-            ]:
-                grad = layer.weight.grad
-                assert grad is not None and grad.isfinite().all() and grad.norm() > 0
-            restored = SpreadUNet(FireViT(ts))
-            restored.load_state_dict(load(root / f"s{ts}" / "best.pt")["model"])
-            f = evaluate(restored, test, "cpu", "spread", choice["threshold"])
-            frames.append(f.assign(ts=ts))
-            for role, task in [("test_af", "AF"), ("test_ba", "BA")]:
-                row = d.detection_rows(role, ts).iloc[:1]
-                ds = d.Samples(row, root, stats, ts, False)
-                frames.append(evaluate(restored.vit, ds, "cpu", task).assign(ts=ts))
-            assert choice == fit(
-                restored, train, val, "cpu", "spread", root / f"s{ts}", 1
-            )
-            print(f"TS{ts} checkpoints, gradients and aligned dates passed")
-        common = pd.MultiIndex.from_frame(f[["event", "date"]])
-        table = report(pd.concat(frames), common, root)
-        assert len(table) == 18
-        assert not table.isna().any().any()
-        print("Integration checks passed. Single-window metrics are not test scores.")
+    vit = FireViT(4)
+
+    def init(mode):
+        torch.manual_seed(4211)
+        return SpreadUNet(vit, mode)
+
+    a, b = init("scalar"), init("vectors")
+    for name, x in a.state_dict().items():
+        y = b.state_dict()[name]
+        if name == "encoder.full.0.weight":
+            y = torch.cat((y[:, :11], y[:, 12:]), 1)
+        assert torch.equal(x, y), name
+    print("Parameters", *[sum(q.numel() for q in m.parameters()) for m in [a, b]])
+    assert len(d.VECTOR_INPUTS) == 25 and d.VECTOR_INPUTS[-3:] == d.B_NAMES
 
 
 if __name__ == "__main__":
-    main()
+    check()
+    import subprocess, sys
+    from tempfile import TemporaryDirectory
+    import shutil
+
+    with TemporaryDirectory() as tmp:
+        code = Path(tmp) / "code"
+        code.mkdir()
+        for n in ("inputs.py", "run.py", "network.py"):
+            shutil.copyfile(Path(__file__).with_name(n), code / n)
+        cmd = [
+            sys.executable,
+            "-u",
+            str(code / "run.py"),
+            "--out",
+            tmp,
+            *sys.argv[1:],
+            "--cpu-check",
+        ]
+        subprocess.run(cmd, check=True)
+        before = [x.stat().st_mtime_ns for x in sorted(Path(tmp).rglob("last.pt"))]
+        assert len(before) == 3
+        subprocess.run(cmd, check=True)
+        assert before == [
+            x.stat().st_mtime_ns for x in sorted(Path(tmp).rglob("last.pt"))
+        ]
+        print("CPU checks passed. Tiny sample metrics are diagnostics only.")

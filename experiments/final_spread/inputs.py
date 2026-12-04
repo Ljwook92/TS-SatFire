@@ -372,14 +372,139 @@ def sequence(x):
     return np.stack([x[:, :13], peak]), x[:, 13:]
 
 
-def normalization(train, cache):
+# Zero-based IDs in the scalar 24-channel local tensor.
+VECTOR_NAMES = [
+    "wind_east",
+    "wind_north",
+    "aspect_sin",
+    "aspect_cos",
+    "forecast_neg_speed_sin",
+    "forecast_neg_speed_cos",
+]
+SCALAR_NAMES = RAW[8:] + D_NAMES[5:] + B_NAMES
+VECTOR_ORDER = [
+    0,
+    1,
+    2,
+    24,
+    25,
+    5,
+    6,
+    7,
+    8,
+    9,
+    26,
+    27,
+    11,
+    12,
+    13,
+    14,
+    28,
+    29,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+]
+VECTOR_INPUTS = [(SCALAR_NAMES + VECTOR_NAMES)[j] for j in VECTOR_ORDER]
+
+
+def direction_components(degrees):
+    valid = np.isfinite(degrees) & (degrees >= 0) & (degrees <= 360)
+    theta = np.deg2rad(np.where(valid, np.where(degrees == 360, 0, degrees), np.nan))
+    return np.stack([np.sin(theta), np.cos(theta)])
+
+
+def wind_components(speed, degrees):
+    speed = np.where(np.isfinite(speed) & (speed >= 0), speed, np.nan)
+    return np.where(speed == 0, 0, -speed * direction_components(degrees))
+
+
+def forecast_components(speed, degrees):
+    # FirePred band 17 contains signed angles. Preserve both signs. Its quadrant
+    # convention is unverified, so these are encoded features, not verified u/v.
+    ok = np.isfinite(degrees) & (degrees >= -180) & (degrees <= 360)
+    wrapped = np.where(ok, np.where(degrees < 0, degrees + 360, degrees), np.nan)
+    return wind_components(speed, wrapped)
+
+
+def vector_layers(e, k):
+    # Derive continuous components on the native FirePred grid before warping.
+    w, affine, crs = grid(e)
+    with rio.open(layer_path(e, k, "FirePred")) as src:
+        same = (src.window_transform(w), src.crs) == (affine, crs)
+        speed, az, aspect, fspeed, faz = src.read(
+            [4, 5, 11, 16, 17],
+            window=w if same else None,
+            masked=True,
+            out_dtype="float32",
+        ).filled(np.nan)
+        fields = np.concatenate(
+            [
+                wind_components(speed, az),
+                direction_components(aspect),
+                forecast_components(fspeed, faz),
+            ]
+        ).astype("f4")
+        if same:
+            return fields
+        dest = np.full((6, N, N), np.nan, "f4")
+        for a, b in zip(fields, dest):
+            reproject(
+                a,
+                b,
+                src_transform=src.transform,
+                src_crs=src.crs,
+                src_nodata=np.nan,
+                dst_transform=affine,
+                dst_crs=crs,
+                dst_nodata=np.nan,
+                resampling=Resampling.bilinear,
+            )
+        return dest
+
+
+def build_vectors(e, root, limit=None):
+    folder = root / e
+    if roles.at[e, "role"] == "test_af" or (folder / "done").is_file():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    for k in range(len(dates[e][:limit])):
+        np.save(folder / f"{k:03d}.npy", vector_layers(e, k))
+    if limit is None:
+        (folder / "done").write_text(str(len(dates[e])))
+
+
+def read_frame(cache, vectors, event, k, step=1):
+    rel = f"{event}/{k:03d}.npy"
+    base = image(cache / rel)[:, ::step, ::step]
+    if vectors is None:
+        return base
+    extra = image(vectors / rel)[:, ::step, ::step]
+    return np.concatenate(
+        [
+            base[:16],
+            extra[:2],
+            base[18:23],
+            extra[2:4],
+            base[24:28],
+            extra[4:],
+            base[30:],
+        ]
+    )
+
+
+def normalization(train, cache, vectors=None):
     if set(train.role) != {"train"}:
         raise ValueError("Normalization requires training data only")
-    moments = np.zeros((3, 50), dtype="f8")
+    moments = np.zeros((3, 50 + int(vectors is not None)), dtype="f8")
     for r in train.itertuples():
         x = np.stack(
             [
-                np.load(cache / r.event / f"{i:03d}.npy", mmap_mode="r")[:, ::8, ::8]
+                read_frame(cache, vectors, r.event, i, 8)
                 for i in range(r.target_index - r.ts, r.target_index)
             ]
         )
@@ -406,7 +531,8 @@ def image(path):
 
 
 class Samples(torch.utils.data.Dataset):
-    def __init__(self, frame, cache, stats, ts, spread=True):
+    def __init__(self, frame, cache, stats, ts, spread=True, vectors=None):
+        self.vectors = vectors if spread else None
         if ts not in (2, 4, 6) or not frame.ts.eq(ts).all():
             raise ValueError("Mixed time lengths")
         self.rows = frame.to_dict("records")
@@ -430,7 +556,7 @@ class Samples(torch.utils.data.Dataset):
                     + timedelta(days=i - indices.start)
                 ):
                     raise ValueError("Nonconsecutive history")
-            frames.append(image(folder / f"{i:03d}.npy"))
+            frames.append(read_frame(self.cache, self.vectors, r["event"], i))
         v, u = sequence(np.stack(frames))
         valid = np.isfinite(v[:, :, [3, 6, 7]]).any(2)
         mu, sd = self.stats
@@ -450,7 +576,7 @@ class Samples(torch.utils.data.Dataset):
             if self.spread:
                 out.update(owner=m["owner"], eligible=~unpack(m["past"]))
         if self.spread:
-            if u.shape != (self.ts, 24, N, N):
+            if u.shape != (self.ts, 24 + int(self.vectors is not None), N, N):
                 raise ValueError("Wrong U-Net schema")
             out["u"] = np.nan_to_num(
                 (u - mu[None, 26:, None, None]) / sd[None, 26:, None, None]
