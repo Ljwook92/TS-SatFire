@@ -1,5 +1,6 @@
-"""ViT with a boundary-gated spread U-Net. One joint model per time length."""
+"""ViT with a boundary-gated spread U-Net. Compare three temporal reductions per input length."""
 
+from copy import deepcopy
 import argparse
 import hashlib
 import json
@@ -13,6 +14,7 @@ import inputs as d
 from network import (
     FireViT,
     SpreadUNet,
+    TEMPORAL_MODES,
     boundary_loss,
     segmentation_loss,
     detection_loss,
@@ -161,6 +163,7 @@ def evaluate(model, data, device, task, cut=0.5):
 
 def fit(model, train, val, device, stage, folder, epochs):
     folder.mkdir(exist_ok=True, parents=True)
+    mode = getattr(model, "temporal_mode", "vit")
     model.to(device)
     params = (
         model.parameters()
@@ -182,7 +185,7 @@ def fit(model, train, val, device, stage, folder, epochs):
     last = folder / "last.pt"
     if last.exists():
         ck = load(last)
-        if ck["ts"] != train.ts or ck["stage"] != stage:
+        if ck["ts"] != train.ts or ck["stage"] != stage or ck["mode"] != mode:
             raise ValueError("Checkpoint mismatch")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
@@ -204,7 +207,9 @@ def fit(model, train, val, device, stage, folder, epochs):
         row = dict(epoch=epoch, loss=loss, macro_iou=score, threshold=cut)
         if score > max([q["macro_iou"] for q in history], default=-1):
             save(
-                dict(model=model.state_dict(), ts=train.ts, stage=stage, **row),
+                dict(
+                    model=model.state_dict(), ts=train.ts, stage=stage, mode=mode, **row
+                ),
                 folder / "best.pt",
             )
         history.append(row)
@@ -214,13 +219,16 @@ def fit(model, train, val, device, stage, folder, epochs):
                 optimizer=opt.state_dict(),
                 ts=train.ts,
                 stage=stage,
+                mode=mode,
                 history=history,
             ),
             last,
         )
         pd.DataFrame(history).to_csv(folder / "history.csv", index=False)
-        print(f"TS{train.ts} {stage}", row, flush=True)
+        print(f"TS{train.ts} {mode}", row, flush=True)
     best = load(folder / "best.pt")
+    if (best["ts"], best["stage"], best["mode"]) != (train.ts, stage, mode):
+        raise ValueError("Best checkpoint mismatch")
     model.load_state_dict(best["model"])
     return {k: v for k, v in best.items() if k != "model"}
 
@@ -238,7 +246,19 @@ def summarize(f):
 
 def report(frames, common, out):
     tables = []
-    for (ts, task), g in frames.groupby(["ts", "task"]):
+    for (ts, task), group in frames.groupby(["ts", "task"]):
+        if set(group["mode"]) != set(TEMPORAL_MODES):
+            raise ValueError(f"Missing method for TS{ts} {task}")
+        reference = None
+        for mode in TEMPORAL_MODES:
+            g = group[group["mode"] == mode]
+            keys = g.set_index(["event", "date"], verify_integrity=True).sort_index()
+            truth = keys.tp + keys.fn
+            if reference is None:
+                reference = truth
+            else:
+                pd.testing.assert_series_equal(reference, truth)
+    for (ts, mode, task), g in frames.groupby(["ts", "mode", "task"], sort=False):
         part = g.set_index(["event", "date"], verify_integrity=True).sort_index()
         scopes = {"native": part}
         if task == "spread":
@@ -252,6 +272,7 @@ def report(frames, common, out):
                     tables.append(
                         dict(
                             ts=ts,
+                            mode=mode,
                             task=task,
                             scope=scope,
                             cohort=cohort,
@@ -260,7 +281,21 @@ def report(frames, common, out):
                     )
     summary = pd.DataFrame(tables)
     summary.to_csv(out / "test_summary.csv", index=False)
-    print(summary.to_string(index=False))
+    compare = summary[summary.task == "spread"].copy()
+    keys = ["ts", "scope", "cohort"]
+    metrics = ["macro_iou", "macro_f1", "fp", "fn"]
+    baseline = compare[compare["mode"] == "mean"][keys + metrics]
+    compare = compare.merge(
+        baseline, on=keys, suffixes=("", "_baseline"), validate="many_to_one"
+    )
+    for metric in metrics:
+        delta = compare[metric] - compare.pop(metric + "_baseline")
+        if metric.startswith("macro"):
+            compare["delta_" + metric + "_pp"] = 100 * delta
+        else:
+            compare["delta_" + metric] = delta
+    compare.to_csv(out / "comparison.csv", index=False)
+    print(compare.to_string(index=False))
     return summary
 
 
@@ -270,8 +305,23 @@ def main():
         parser.add_argument("--" + k, type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--vit-epochs", type=int, default=30)
+    parser.add_argument(
+        "--ts", type=int, choices=(2, 4, 6), nargs="+", default=[2, 4, 6]
+    )
     parser.add_argument("--audit", action="store_true")
     args = parser.parse_args()
+    if len(set(args.ts)) != len(args.ts):
+        raise ValueError("Choose each length at most once")
+    print(
+        "Lengths",
+        args.ts,
+        "modes",
+        TEMPORAL_MODES,
+        "ViT epochs",
+        args.vit_epochs,
+        "joint epochs",
+        args.epochs,
+    )
     if min(args.epochs, args.vit_epochs) < 1:
         raise ValueError("Epochs must be positive")
     torch.set_num_threads(4)
@@ -310,6 +360,8 @@ def main():
     ]
     cfg = dict(
         seed=SEED,
+        lengths=args.ts,
+        modes=list(TEMPORAL_MODES),
         epochs=args.epochs,
         vit_epochs=args.vit_epochs,
         paths={k: str(getattr(args, k).resolve()) for k in ["raw", "clean", "assets"]},
@@ -344,7 +396,7 @@ def main():
             print("Cached", e, flush=True)
         (cache / "complete").touch()
     choices = []
-    for ts in (2, 4, 6):
+    for ts in args.ts:
         folder = out / f"ts{ts}"
         folder.mkdir(exist_ok=True)
         split = w[w.ts == ts]
@@ -360,11 +412,6 @@ def main():
         vit = FireViT(ts)
         fit(vit, train, val, device, "vit", folder / "vit", args.vit_epochs)
         vit.cpu()
-        torch.manual_seed(SEED)
-        model = SpreadUNet(vit)
-        choice = fit(
-            model, train, val, device, "spread", folder / "spread", args.epochs
-        )
         # Compare TS on identical validation dates with thresholds locked from validation.
         common_val = va.merge(
             w[(w.ts == 6) & (w.role == "val")][["event", "target_date"]],
@@ -373,17 +420,24 @@ def main():
         )
         if len(common_val) != 200:
             raise ValueError("Unexpected shared validation dates")
-        vf = evaluate(
-            model,
-            d.Samples(common_val, cache, stats, ts),
-            device,
-            "spread",
-            choice["threshold"],
-        )
-        vf.to_csv(folder / "common_validation.csv", index=False)
-        choice["common_val_iou"] = float(summarize(vf)["macro_iou"])
-        choices.append(choice)
-        del model, vit
+        for mode in TEMPORAL_MODES:
+            # A fresh copy prevents the previous joint fit from updating the next arm.
+            torch.manual_seed(SEED)
+            model = SpreadUNet(deepcopy(vit), temporal_mode=mode)
+            arm = folder / mode
+            choice = fit(model, train, val, device, "spread", arm, args.epochs)
+            vf = evaluate(
+                model,
+                d.Samples(common_val, cache, stats, ts),
+                device,
+                "spread",
+                choice["threshold"],
+            )
+            vf.to_csv(arm / "common_validation.csv", index=False)
+            choice["common_val_iou"] = float(summarize(vf)["macro_iou"])
+            choices.append(choice)
+            del model
+        del vit
     # Freeze every decision before measuring any test score.
     (out / "selection.json").write_text(
         json.dumps(
@@ -399,8 +453,18 @@ def main():
         ts = choice["ts"]
         folder = out / f"ts{ts}"
         stats = np.load(folder / "stats.npy")
-        model = SpreadUNet(FireViT(ts))
-        model.load_state_dict(load(folder / "spread" / "best.pt")["model"])
+        mode = choice["mode"]
+        arm = folder / mode
+        model = SpreadUNet(FireViT(ts), temporal_mode=mode)
+        ck = load(arm / "best.pt")
+        if (ck["ts"], ck["mode"], ck["epoch"], ck["threshold"]) != (
+            ts,
+            mode,
+            choice["epoch"],
+            choice["threshold"],
+        ):
+            raise ValueError("Test checkpoint differs from validation choice")
+        model.load_state_dict(ck["model"])
         model.to(device).eval()
         test = w[(w.ts == ts) & (w.role == "test_ba")]
         rows = evaluate(
@@ -414,13 +478,14 @@ def main():
             ds = d.Samples(d.detection_rows(role, ts), cache, stats, ts, False)
             det = evaluate(model.vit, ds, device, task)
             rows = pd.concat([rows, det], ignore_index=True)
-        rows = rows.assign(ts=ts)
+        rows = rows.assign(ts=ts, mode=mode)
         if rows.groupby("task").size().to_dict() != dict(
             AF=85, BA=699, spread=len(test)
         ):
             raise ValueError(f"Incomplete test evaluation TS{ts}")
-        rows.to_csv(folder / "spread" / "test_frames.csv", index=False)
+        rows.to_csv(arm / "test_frames.csv", index=False)
         frames.append(rows)
+        del model
     frames = pd.concat(frames, ignore_index=True)
     frames.to_csv(out / "test_frames.csv", index=False)
     report(frames, common, out)

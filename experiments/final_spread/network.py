@@ -177,9 +177,17 @@ class Encoder(nn.Module):
         return deep, mid[:, :, -1], S * (1 + H.tanh())
 
 
+TEMPORAL_MODES = ("mean", "mean_last", "mean_last_previous")
+
+
 class SpreadUNet(nn.Module):
-    def __init__(self, vit):
+    def __init__(self, vit, temporal_mode="mean"):
         super().__init__()
+        if temporal_mode not in TEMPORAL_MODES:
+            raise ValueError(f"Unknown temporal mode {temporal_mode}")
+        if temporal_mode == "mean_last_previous" and vit.length < 2:
+            raise ValueError("Previous-day features need at least two days")
+        self.temporal_mode = temporal_mode
         self.vit = vit
         self.encoder = Encoder(vit.length)
         self.projection = nn.Conv2d(64, 128, 1)
@@ -188,6 +196,21 @@ class SpreadUNet(nn.Module):
         self.output = nn.Conv2d(32, 1, 1)
         nn.init.normal_(self.projection.weight, std=0.001)
         nn.init.zeros_(self.projection.bias)
+        # Create this layer last to preserve the initialization of every shared weight.
+        if temporal_mode != "mean":
+            channels = 256 if temporal_mode == "mean_last" else 384
+            self.temporal_projection = nn.Conv2d(channels, 128, 1, bias=False)
+            nn.init.zeros_(self.temporal_projection.weight)
+            nn.init.eye_(self.temporal_projection.weight[:, :128, 0, 0])
+
+    def aggregate_time(self, deep):
+        mean = deep.mean(2)
+        if self.temporal_mode == "mean":
+            return mean
+        maps = [mean, deep[:, :, -1]]
+        if self.temporal_mode == "mean_last_previous":
+            maps.append(deep[:, :, -2])
+        return self.temporal_projection(torch.cat(maps, dim=1))
 
     def forward(self, v, valid, u):
         if (
@@ -197,7 +220,7 @@ class SpreadUNet(nn.Module):
             raise ValueError("Unaligned AF/BA and spread inputs")
         aux, features = self.vit(v, valid)
         deep, mid, gated = self.encoder(u)
-        merged = deep.mean(2) + self.projection(features)
+        merged = self.aggregate_time(deep) + self.projection(features)
 
         def up(z):
             return F.interpolate(
