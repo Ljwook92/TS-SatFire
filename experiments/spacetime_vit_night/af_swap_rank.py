@@ -42,17 +42,20 @@ def load_model(net, checkpoint, device):
     return net.to(device).eval()
 
 
-def input_indices(data, rows):
+def input_indices(data, rows, *, masked_history=False):
     requested = set(zip(rows.event, rows.last_input))
     lookup = {}
     for i, (event, _, w) in enumerate(data.windows):
         key = (event, w[-1].date)
         if key not in requested:
             continue
-        if w[0] is None or pd.Timestamp(w[-1].date) - pd.Timestamp(w[0].date) != pd.Timedelta(
-            days=1
-        ):
-            raise ValueError(f"Nonconsecutive AF input: {key}")
+        for lag, row in enumerate(reversed(w)):
+            if row is None and masked_history and lag >= 4:
+                continue
+            if row is None or pd.Timestamp(w[-1].date) - pd.Timestamp(row.date) != pd.Timedelta(
+                days=lag
+            ):
+                raise ValueError(f"Nonconsecutive AF input: {key}")
         if key in lookup:
             raise ValueError(f"Duplicate AF window: {key}")
         lookup[key] = i
@@ -201,12 +204,18 @@ def pair_summary(p):
     )
 
 
-def forecast(original, task, arm, cache, run, ref, prep, rows, device, *, net=None, raw=False):
+def forecast(
+    original, task, arm, cache, run, ref, prep, rows, device, *, net=None, raw=False, af_data=None
+):
     if net is None:
         net = load_model(task.TaskViT(), run / arm / "best.pt", device)
     cnn = load_model(original.SpreadCNN(), ref / "boundary_afba/best.pt", device)
-    data = task.Images(cache, run / "extra", "test_ba", arm, "dense")
-    idx = input_indices(data, rows)
+    data = (
+        af_data
+        if af_data is not None
+        else task.Images(cache, run / "extra", "test_ba", arm, "dense")
+    )
+    idx = input_indices(data, rows, masked_history=af_data is not None)
     ds = original.Forecasts(rows, prep / "cache", ref / "inputs", True)
     archived = pd.read_csv(ref / "test_frames.csv", dtype={"event": str})
     archived = archived[archived.arm == "boundary_afba"].set_index(

@@ -29,8 +29,8 @@ ARMS = {
 
 
 class TaskViT(NightViT):
-    def __init__(self):
-        super().__init__(ts=2, input_channels=18)
+    def __init__(self, ts=2):
+        super().__init__(ts=ts, input_channels=18)
         self.output = nn.Sequential(self.heads[0][0], nn.GELU(), nn.Conv2d(16, 2, 1))
         del self.heads
 
@@ -119,8 +119,8 @@ def prepare_extra(raw, cache, extra, meta):
 
 
 class Images(Windows):
-    def __init__(self, cache, extra, role, arm, protocol):
-        super().__init__(cache, [role], protocol, ts=2)
+    def __init__(self, cache, extra, role, arm, protocol, ts=2):
+        super().__init__(cache, [role], protocol, ts=ts)
         self.task, self.raw3, _ = ARMS[arm]
         self.extra, self.role = extra, role
         with np.load(extra / "norm.npz") as z:
@@ -130,10 +130,10 @@ class Images(Windows):
         base, labels, event, _, days = super().__getitem__(i)
         j = int(self.task == "BA")
         source = base[j]
-        pixels = torch.zeros(2, 18, 256, 256)
+        pixels = torch.zeros(len(source), 18, 256, 256)
         pixels[:, :13] = source[:, :13]
         pixels[:, -2:] = source[:, -2:]
-        y = torch.zeros(2, 2, 256, 256, dtype=torch.bool)
+        y = torch.zeros(len(source), 2, 256, 256, dtype=torch.bool)
         known = torch.zeros_like(y)
         y[:, 0], known[:, 0] = labels[j], labels[j + 2]
         for t, row in enumerate(self.windows[i][2]):

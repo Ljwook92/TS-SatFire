@@ -30,8 +30,8 @@ KEY = ["event", "start", "end", "slot", "date"]
 class PyramidAF(task.TaskViT):
     """Mix valid patches separately for each time slot before upsampling."""
 
-    def __init__(self, rates):
-        super().__init__()
+    def __init__(self, rates, ts=2):
+        super().__init__(ts=ts)
 
         def branch(kernel, rate=1):
             return nn.Sequential(
