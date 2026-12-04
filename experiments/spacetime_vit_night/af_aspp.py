@@ -22,6 +22,7 @@ VARIANTS = {
     "AF_aux": ("AF_aux", None),
     "AF_aux_ASPP": ("AF_aux", (1, 2, 4)),
 }
+COMPLETE = {**VARIANTS, "AF_aux_control": ("AF_aux", (1, 1, 1))}
 BINS = ("within_1px", "over_1_to_3px", "over_3px", "no_fire")
 KEY = ["event", "start", "end", "slot", "date"]
 
@@ -244,7 +245,7 @@ def report(frame, out, role):
                     )
                 )
     table = pd.DataFrame(results)
-    table["reference"] = table.arm.map({k: v[0] for k, v in VARIANTS.items()}).fillna("TS4_clean")
+    table["reference"] = table.arm.map({k: v[0] for k, v in COMPLETE.items()}).fillna("TS4_clean")
     refs = table.set_index(["protocol", "mode", "arm"])
     for metric in ["macro_iou", "pooled_iou", "macro_f1", "pooled_f1", "fp", "fn"]:
         scale = 1 if metric in ("fp", "fn") else 100
@@ -320,6 +321,21 @@ def run(args):
         device=args.device,
         sources={str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
     )
+    previous = getattr(args, "previous", None)
+    variants = VARIANTS
+    if previous is not None:
+        if previous.resolve() == out.resolve():
+            raise ValueError("Use a separate folder for the new control")
+        if json.loads((previous / "config.json").read_text()) != json.loads(json.dumps(config)):
+            raise ValueError("Previous ASPP settings, split or source files differ")
+        variants = COMPLETE
+        config["variants"] = variants
+        config["previous"] = str(previous.resolve())
+        config["reused"] = {
+            name: hashlib.sha256((previous / name / "best.pt").read_bytes()).hexdigest()
+            for name, (_, rates) in VARIANTS.items()
+            if rates
+        }
     record = out / "config.json"
     content = json.dumps(config, indent=2)
     if record.exists() and record.read_text() != content:
@@ -328,15 +344,19 @@ def run(args):
     print("Epochs", args.epochs, "batch", args.batch, "learning rate", args.lr, flush=True)
     models = {
         name: restore(task.TaskViT(), archive / name / "best.pt", args.device)
-        for name, (_, rates) in VARIANTS.items()
+        for name, (_, rates) in variants.items()
         if rates is None
     }
     ts4 = restore(task.NightViT(ts=4), clean / "best.pt", args.device)
     train = task.Images(cache, extra, "train", "AF_base", "train")
     val = task.Images(cache, extra, "val", "AF_base", "paper")
     # AF_base and AF_aux share all images and both labels. Only the loss uses the aux flag.
-    for name, (base, rates) in VARIANTS.items():
+    for name, (base, rates) in variants.items():
         if rates is None:
+            continue
+        if previous is not None and name in config["reused"]:
+            print("Reusing", name, flush=True)
+            models[name] = restore(PyramidAF(rates), previous / name / "best.pt", args.device)
             continue
         torch.manual_seed(4211)
         folder = out / name
@@ -345,7 +365,7 @@ def run(args):
         print(name, "parameters", sum(p.numel() for p in model.parameters()), flush=True)
         task.fit(model, train, val, folder, task.ARMS[base][2], args)
         models[name] = model.eval()
-    models = {name: models[name] for name in VARIANTS}
+    models = {name: models[name] for name in variants}
     dense = task.Images(cache, extra, "val", "AF_base", "dense")
     dense.windows = [
         w
@@ -355,7 +375,7 @@ def run(args):
     ]
     positive = {name: positive_logits(model, dense, args) for name, model in models.items()}
     cuts, calibration = {}, []
-    for name, (base, rates) in VARIANTS.items():
+    for name, (base, rates) in variants.items():
         scores = positive[name]
         target = int((positive[base] >= 0).sum())
         cut = match_cut(scores, target) if rates else 0.0
@@ -420,6 +440,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("clean", "archive", "out"):
         parser.add_argument(key, type=Path)
+    parser.add_argument(
+        "--previous", type=Path, help="Reuse the original ASPP run and fit only AF_aux_control"
+    )
     options = parser.parse_args()
     options.device = "cuda"
     print("GPU", torch.cuda.get_device_name(0), flush=True)

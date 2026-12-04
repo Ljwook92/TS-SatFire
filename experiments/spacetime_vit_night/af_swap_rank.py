@@ -49,7 +49,9 @@ def input_indices(data, rows):
         key = (event, w[-1].date)
         if key not in requested:
             continue
-        if w[0] is None or pd.Timestamp(w[-1].date) - pd.Timestamp(w[0].date) != pd.Timedelta(days=1):
+        if w[0] is None or pd.Timestamp(w[-1].date) - pd.Timestamp(w[0].date) != pd.Timedelta(
+            days=1
+        ):
             raise ValueError(f"Nonconsecutive AF input: {key}")
         if key in lookup:
             raise ValueError(f"Duplicate AF window: {key}")
@@ -199,8 +201,9 @@ def pair_summary(p):
     )
 
 
-def forecast(original, task, arm, cache, run, ref, prep, rows, device):
-    net = load_model(task.TaskViT(), run / arm / "best.pt", device)
+def forecast(original, task, arm, cache, run, ref, prep, rows, device, *, net=None, raw=False):
+    if net is None:
+        net = load_model(task.TaskViT(), run / arm / "best.pt", device)
     cnn = load_model(original.SpreadCNN(), ref / "boundary_afba/best.pt", device)
     data = task.Images(cache, run / "extra", "test_ba", arm, "dense")
     idx = input_indices(data, rows)
@@ -247,6 +250,10 @@ def forecast(original, task, arm, cache, run, ref, prep, rows, device):
         identifiers = dict(event=r.event, date=r.target_date)
         for arm_name, pred in (("old_AF", baseline), ("new_AF", proposed)):
             frames.append(dict(**identifiers, arm=arm_name, **counts(pred, truth)))
+        if raw:
+            frames.append(
+                dict(**identifiers, arm="new_AF_raw05", **counts((new >= 0.5) & ~past, truth))
+            )
         dist = np.expm1(x[63].numpy())
         matches = match_pixels(owner.numpy(), past, dist, old, truth)
         for segment, i, j in matches:
