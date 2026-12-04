@@ -457,6 +457,10 @@ def evaluate_pair(out, split, w, cfg):
     selected = max(choices, key=lambda x: x["macro_iou"])
     atomic_json(out / "selection.json", dict(validation=choices, selected=selected))
     print("Validation-selected", selected, flush=True)
+    if not cfg["tiny"]:
+        from recover_test import detection_coverage, check_keys
+        detection, audit = detection_coverage(d, cache, ts)
+        audit.to_csv(folder / "detection_coverage.csv", index=False)
     frames = []
     for choice in choices:
         m = choice["mode"]
@@ -469,16 +473,13 @@ def evaluate_pair(out, split, w, cfg):
         ds = data(split[split.role == "test_ba"], cache, folder, m, ts)
         scores = evaluate(model, ds, cfg["device"], "spread", choice["threshold"])
         if not cfg["tiny"]:
-            for role, task in [("test_af", "AF"), ("test_ba", "BA")]:
-                det = d.Samples(d.detection_rows(role, ts), cache, ds.stats, ts, False)
+            for task, eligible in detection.items():
+                det = d.Samples(eligible, cache, ds.stats, ts, False)
                 scores = pd.concat(
                     [scores, evaluate(model.vit, det, cfg["device"], task)],
                     ignore_index=True,
                 )
-            if scores.groupby("task").size().to_dict() != dict(
-                AF=85, BA=699, spread=len(ds)
-            ):
-                raise ValueError("Incomplete test coverage")
+            check_keys(scores, split[split.role == "test_ba"], detection)
         frames.append(scores.assign(ts=ts, mode=m))
         del model
     table = pd.concat(frames, ignore_index=True)
@@ -494,6 +495,8 @@ def verify_source(source, cfg):
         "network.py": "6299a8d25ef366074dfdc638332c1f04d20077586ccd6492d0dea6434f30c293",
         "run.py": "269aa0d62397606ca4738a09d5479164dfe0976b4f4b801d23529fe684481838",
     }
+    if old["hashes"].get("run.py") == "7fa9738291fa4657642714e73bad2e372e3da7c8f0d9c3b3cfccfc9e4272be94":
+        expected.update({"run.py": "7fa9738291fa4657642714e73bad2e372e3da7c8f0d9c3b3cfccfc9e4272be94", "recover_test.py": "eeab00e1444451c295ed1dfa670547b16170df21defbcc66d232fb8560d47742"})
     if (
         any(old["hashes"].get(k) != v for k, v in {**cfg["assets"], **expected}.items())
         or old["paths"]["raw"] != cfg["raw"]

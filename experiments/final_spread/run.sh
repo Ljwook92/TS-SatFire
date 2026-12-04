@@ -23,7 +23,16 @@ export DIRECTION_LOCK=1
 exec 9>"$out/run.lock"
 flock -n 9 || { echo "The output directory is already in use"; exit 1; }
 mkdir -p "$out/code"
-for src in inputs.py network.py run.py; do
+# A prior release has its own immutable snapshot and configuration.
+sources=(inputs.py network.py run.py recover_test.py)
+if [[ -f "$out/config.json" && -f "$out/code/run.py" ]] &&
+   [[ "$(sha256sum "$out/code/run.py" | cut -d' ' -f1)" == "c479a330d035903cc1dcdd26d7631b7a98c4fecb9649901cddd8bf7e7f1a0287" ]]; then
+    sources=(inputs.py network.py)
+    if [[ -f "$out/selection.json" ]]; then
+        exec "$py" -u "$here/recover_test.py" "$out" --assets "$assets" --clean "$clean" 9>&-
+    fi
+fi
+for src in "${sources[@]}"; do
     if [[ -f "$out/code/$src" ]]; then
         cmp -s "$here/$src" "$out/code/$src" || { echo "Source changed. Use a new run directory."; exit 1; }
     else
