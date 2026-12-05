@@ -117,7 +117,7 @@ class FireViT(nn.Module):
             ]
         )
 
-    def forward(self, v, valid):
+    def forward(self, v, valid, all_slots=False):
         b, s, t, c, h, w = v.shape
         assert (s, t, c, h, w) == (2, self.length, 13, 256, 256)
         mask = (
@@ -136,18 +136,24 @@ class FireViT(nn.Module):
             z = block(z, mask)
         z = z.reshape(b, 2, t, 64, 64, 32)
         # AF refinement only. BA keeps its original branch.
-        af = self.refine(z[:, 0, -1:], mask.reshape(b, 2, t, 64, 64)[:, 0, -1:])[:, 0]
-        last = (
-            torch.stack((af, z[:, 1, -1]), 1)
-            .reshape(b * 2, 64, 64, 32)
-            .permute(0, 3, 1, 2)
-        )
+        days = slice(None) if all_slots else slice(-1, None)
+        af = self.refine(z[:, 0, days], mask.reshape(b, 2, t, 64, 64)[:, 0, days])
+        features = torch.stack([af, z[:, 1, days]], dim=1)
+        n = features.shape[2]
+        low = features.permute(0, 1, 2, 5, 3, 4).reshape(b * 2 * n, 32, 64, 64)
         hi = F.interpolate(
-            last, size=(h, w), mode="bilinear", align_corners=False
-        ).reshape(b, 2, 32, h, w)
-        joined = torch.cat([hi, v[:, :, -1]], 2)
-        logits = torch.cat([head(joined[:, j]) for j, head in enumerate(self.heads)], 1)
-        return logits, last.reshape(b, 64, 64, 64)
+            low, size=(h, w), mode="bilinear", align_corners=False
+        ).reshape(b, 2, n, 32, h, w)
+        joined = torch.cat([hi, v[:, :, days]], 3)
+        logits = torch.stack(
+            [
+                head(joined[:, j].reshape(b * n, 45, h, w)).reshape(b, n, h, w)
+                for j, head in enumerate(self.heads)
+            ],
+            1,
+        )
+        last = features[:, :, -1].permute(0, 1, 4, 2, 3).reshape(b, 64, 64, 64)
+        return (logits if all_slots else logits[:, :, -1]), last
 
 
 def conv(cin, cout, dim):
@@ -174,7 +180,11 @@ class Encoder(nn.Module):
         deep = self.deep(F.avg_pool3d(mid, (1, 2, 2)))
         H = self.history(seq[:, -self.history[0][0].in_channels :]).squeeze(2)
         S = full[:, :, -1]
-        return deep, mid[:, :, -1], S * (1 + H.tanh())
+        return (
+            deep,
+            mid[:, :, -1],
+            S if getattr(self, "disable_gate", False) else S * (1 + H.tanh()),
+        )
 
 
 TEMPORAL_MODES = ("mean", "mean_last", "mean_last_previous")
@@ -241,7 +251,12 @@ class SpreadUNet(nn.Module):
             raise ValueError("Unaligned AF/BA and spread inputs")
         aux, features = self.vit(v, valid)
         deep, mid, gated = self.encoder(u)
-        merged = self.fuse(self.aggregate_time(deep), self.projection(features))
+        deep = self.aggregate_time(deep)
+        merged = (
+            deep
+            if getattr(self, "disable_features", False)
+            else self.fuse(deep, self.projection(features))
+        )
 
         def up(z):
             return F.interpolate(
@@ -249,7 +264,12 @@ class SpreadUNet(nn.Module):
             )
 
         half = self.up128(torch.cat([up(merged), mid], 1))
-        full = self.up256(torch.cat([up(half), gated, aux.sigmoid()], 1))
+        prob = (
+            torch.zeros_like(aux)
+            if getattr(self, "disable_prob", False)
+            else aux.sigmoid()
+        )
+        full = self.up256(torch.cat([up(half), gated, prob], 1))
         return aux, self.output(full)[:, 0]
 
 
