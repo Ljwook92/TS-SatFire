@@ -22,6 +22,11 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--smoke", action="store_true")
+    p.add_argument(
+        "--recover-from",
+        type=Path,
+        help="Read an interrupted fusion run into a fresh --out",
+    )
     a = p.parse_args()
     if a.workers < 0:
         p.error("--workers must be nonnegative")
@@ -87,7 +92,21 @@ def main():
     )
     if not (vit / "pretrain.pt").is_file():
         p.error(f"Missing {vit}/pretrain.pt")
-    if not a.smoke and not a.check and not torch.cuda.is_available():
+    from recovery import plan, copy_complete
+
+    pending = list(NEW)
+    old_root = None
+    if a.recover_from:
+        old_root = a.recover_from.expanduser().resolve()
+        if not old_root.is_dir() or old_root == ref or old_root in out.parents:
+            p.error("Supply the previous fusion folder and a separate fresh --out")
+        for arm in NEW:
+            old = old_root / stage / f"{arm}-{a.seed}"
+            action, n = plan(old, arm, cfg, vit, data, a.smoke)
+            print(arm, action, "saved epochs", n, flush=True)
+            if action == "reuse":
+                pending.remove(arm)
+    if pending and not a.smoke and not a.check and not torch.cuda.is_available():
         p.error("Full training requires an allocated GPU")
     print(
         "Device",
@@ -121,7 +140,14 @@ def main():
         out.mkdir(parents=True, exist_ok=False)
     if a.smoke:
         common.append("--smoke")
-    launch(common, NEW, out, a.check)
+    if old_root:
+        common.extend(["--recover-from", str(old_root)])
+        if not a.check:
+            for arm in set(NEW) - set(pending):
+                rel = Path(stage) / f"{arm}-{a.seed}"
+                copy_complete(old_root / rel, out / rel, a.smoke)
+    if pending:
+        launch(common, pending, out, a.check)
     if not a.check:
         summarize(out, a.seed, a.smoke, ORDER, dict.fromkeys(paths, ref))
         with (out / ("smoke_val.csv" if a.smoke else "comparison.csv")).open() as f:

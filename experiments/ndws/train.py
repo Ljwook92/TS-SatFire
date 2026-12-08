@@ -277,7 +277,10 @@ def main():
     p.add_argument(
         "--from-vit", type=Path, help="Original vit-SEED directory for fusion controls"
     )
+    p.add_argument("--recover-from", type=Path)
     a = p.parse_args()
+    if a.recover_from and not a.from_vit:
+        p.error("Recovery is for fusion controls only")
     if (a.arm in FUSION_ARMS) != (a.from_vit is not None):
         p.error("Supply --from-vit exactly for the three fusion controls")
     if a.epochs < 1 or a.pretrain < 0:
@@ -365,7 +368,25 @@ def main():
         train = loader("train")
         opt = torch.optim.AdamW(net.parameters(), lr=3e-4)
         best = -1
-        for epoch in range(1, (1 if a.smoke else epochs) + 1):
+        start = 1
+        if a.recover_from:
+            from recovery import plan, restore
+            import shutil
+
+            old = a.recover_from / root.parent.name / root.name
+            action, n = plan(old, a.arm, vars(a), a.from_vit, a.data, a.smoke)
+            print("Recovery", action, "saved epochs", n, flush=True)
+            if action == "resume":
+                start, selected = restore(old, root, net, opt, train, val, device)
+                best, threshold = selected["val_ap"], selected["threshold"]
+            elif action in ("evaluate", "reuse"):
+                for name in ("forecast.pt", "selection.json", "history.jsonl"):
+                    shutil.copy2(old / name, root / name)
+                threshold = json.loads((root / "selection.json").read_text())[
+                    "threshold"
+                ]
+                start = epochs + 1
+        for epoch in range(start, (1 if a.smoke else epochs) + 1):
             net.train()
             total = 0.0
             for i, batch in enumerate(train, 1):
@@ -406,6 +427,10 @@ def main():
                     (root / "selection.json").write_text(
                         json.dumps(dict(**row, threshold=threshold), indent=2)
                     )
+            if a.from_vit:
+                from recovery import save_epoch
+
+                save_epoch(root, net, opt, train, val, a.arm, a.seed, device, epoch)
         net.load_state_dict(
             torch.load(root / (tag + ".pt"), map_location=device, weights_only=True)
         )
