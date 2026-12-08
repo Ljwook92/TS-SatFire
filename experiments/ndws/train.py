@@ -206,10 +206,62 @@ def metrics(y, p, cut):
     )
 
 
+FUSION_ARMS = ("vit_only", "latent_only", "prob_only")
+
+
+class SinglePath(FireViBE):
+    """Keep the original pretraining weights and physically remove unused layers."""
+
+    def __init__(self, arm, checkpoint):
+        super().__init__("vit")
+        self.load_state_dict(
+            torch.load(checkpoint, map_location="cpu", weights_only=True)
+        )
+        self.arm = arm
+        if arm == "vit_only":
+            for name in ("enc", "mid", "deep", "half_up", "out", "high"):
+                delattr(self, name)
+        if arm != "latent_only":
+            self.project = None
+        else:
+            # The two probability channels were appended last in FireViBE.forward.
+            first = self.high[0]
+            first.weight = nn.Parameter(first.weight[:, :96].detach().clone())
+            first.in_channels = 96
+
+    def forward(self, x, b):
+        v, aux = self.vit(x)
+        if self.arm == "vit_only":
+            prev = x[:, 11]
+            # No known state at t: marginalize with equal weights in probability space.
+            avg = torch.logsumexp(F.logsigmoid(aux), 1) - torch.logsumexp(
+                F.logsigmoid(-aux), 1
+            )
+            return (
+                torch.where(
+                    prev == 1, aux[:, 0], torch.where(prev == 0, aux[:, 1], avg)
+                ),
+                aux,
+            )
+        s = self.enc(x)
+        m = self.mid(F.avg_pool2d(s, 2))
+        z = self.deep(F.avg_pool2d(m, 2))
+        if self.project is not None:
+            z = z + self.project(v)
+        pieces = [up(self.half_up(torch.cat((up(z), m), 1))), s]
+        if self.arm == "prob_only":
+            pieces.append(
+                aux.sigmoid() * torch.stack((x[:, 11] == 1, x[:, 11] == 0), 1)
+            )
+        return self.out(self.high(torch.cat(pieces, 1)))[:, 0], aux
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data", type=Path, required=True)
-    p.add_argument("--arm", choices=["unet", "gate", "vit", "both"], default="both")
+    p.add_argument(
+        "--arm", choices=["unet", "gate", "vit", "both", *FUSION_ARMS], default="both"
+    )
     p.add_argument("--out", type=Path, default=Path("ndws_runs"))
     p.add_argument("--seed", type=int, default=4211)
     p.add_argument("--pretrain", type=int, default=10)
@@ -222,7 +274,12 @@ def main():
         action="store_true",
         help="Short training and validation, no test evaluation",
     )
+    p.add_argument(
+        "--from-vit", type=Path, help="Original vit-SEED directory for fusion controls"
+    )
     a = p.parse_args()
+    if (a.arm in FUSION_ARMS) != (a.from_vit is not None):
+        p.error("Supply --from-vit exactly for the three fusion controls")
     if a.epochs < 1 or a.pretrain < 0:
         p.error("Invalid epoch count")
     torch.set_num_threads(3)
@@ -245,7 +302,13 @@ def main():
             num_workers=a.workers,
         )
 
-    net = FireViBE(a.arm).to(device)
+    if a.from_vit:
+        if not a.check:
+            np.testing.assert_array_equal(st, np.load(a.from_vit / "stats.npy"))
+        net = SinglePath(a.arm, a.from_vit / "pretrain.pt").to(device)
+        print("Loaded validation-selected pretraining", a.from_vit, flush=True)
+    else:
+        net = FireViBE(a.arm).to(device)
     print("parameters", sum(v.numel() for v in net.parameters()))
     if a.check:
         d = read(ids["train"][0])
@@ -253,6 +316,24 @@ def main():
         for original, changed in zip(inputs(d, st), inputs(swapped, st)):
             np.testing.assert_array_equal(original, changed)
         batch = move(next(iter(loader("train"))), device)
+        if a.from_vit:
+            # Isolate the main forecast gradient from auxiliary supervision.
+            x, b, y = batch
+            out, aux = net(x, b)
+            grad = torch.autograd.grad(loss(out, y, y >= 0), aux, allow_unused=True)[0]
+            if a.arm == "latent_only":
+                assert grad is None and net.high[0].in_channels == 96
+            else:
+                assert grad is not None and grad.abs().sum() > 0
+                assert net.project is None
+            if a.arm == "vit_only":
+                assert all(k.startswith("vit.") for k in net.state_dict())
+                unknown = x[:, 11] < 0
+                torch.testing.assert_close(
+                    out.sigmoid()[unknown], aux.sigmoid().mean(1)[unknown]
+                )
+            assert net.gate is None
+            print("PASS forecast path", a.arm)
         for pre in [True, False] if net.vit else [False]:
             net.zero_grad(set_to_none=True)
             value = step(net, batch, pre)
@@ -263,8 +344,9 @@ def main():
             if net.vit:
                 assert net.vit.patch.weight.grad.abs().sum() > 0
             if not pre:
-                assert net.out.weight.grad.abs().sum() > 0
-                if net.vit:
+                if a.arm != "vit_only":
+                    assert net.out.weight.grad.abs().sum() > 0
+                if net.project is not None:
                     assert net.project.weight.grad.abs().sum() > 0
                 if net.gate:
                     assert net.gate[-1].weight.grad.abs().sum() > 0
@@ -276,7 +358,7 @@ def main():
     np.save(root / "stats.npy", st)
     val = loader("eval")
     for pre, epochs in [(True, a.pretrain), (False, a.epochs)]:
-        if not epochs or (pre and net.vit is None):
+        if not epochs or (pre and (net.vit is None or a.from_vit)):
             continue
         tag = "pretrain" if pre else "forecast"
         # Reset the sampler so pretraining does not shift forecast minibatches.

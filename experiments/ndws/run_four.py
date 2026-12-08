@@ -13,10 +13,14 @@ from pathlib import Path
 ARMS = ("unet", "gate", "vit", "both")
 
 
-def summarize(root, seed, smoke):
+def summarize(root, seed, smoke, arms=ARMS, references=None):
     rows = []
-    for arm in ARMS:
-        path = root / ("smoke" if smoke else "train") / f"{arm}-{seed}"
+    for arm in arms:
+        path = (
+            (references or {}).get(arm, root)
+            / ("smoke" if smoke else "train")
+            / f"{arm}-{seed}"
+        )
         choice = json.loads((path / "selection.json").read_text())
         results = json.loads(
             (path / ("smoke_val.json" if smoke else "test.json")).read_text()
@@ -43,6 +47,53 @@ def summarize(root, seed, smoke):
         w.writeheader()
         w.writerows(rows)
     print("Results", dest, flush=True)
+
+
+def launch(common, arms, root, check):
+    active = {}
+    failures = []
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        for arm in arms:
+            log = None if check else (root / f"{arm}.log").open("x")
+            try:
+                proc = subprocess.Popen(
+                    common + ["--arm", arm],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                active[arm] = proc
+                print("Starting", arm, proc.pid, log.name if log else "", flush=True)
+            finally:
+                if log:
+                    log.close()
+        while active:
+            for arm, proc in list(active.items()):
+                rc = proc.poll()
+                if rc is None:
+                    continue
+                del active[arm]
+                if rc:
+                    failures.append(arm)
+                print("Finished" if not rc else "FAILED", arm, "exit", rc, flush=True)
+            if active:
+                time.sleep(1)
+    finally:
+        for proc in active.values():
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for proc in active.values():
+            proc.wait()
+    if failures:
+        raise SystemExit("Failed arms: " + ", ".join(failures))
 
 
 def main():
@@ -87,7 +138,7 @@ def main():
         print(split, len(examples), flush=True)
     if not a.smoke and not torch.cuda.is_available():
         p.error(
-            "CUDA unavailable. Run inside the GPU allocation or use --smoke for a CPU check."
+            "CUDA unavailable. Use a GPU allocation or --smoke for a CPU check."
         )
     print(
         "Device",
@@ -121,50 +172,7 @@ def main():
         common.append("--check")
     if a.smoke:
         common.append("--smoke")
-    active = {}
-    failures = []
-
-    def stop(signum, frame):
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGTERM, stop)
-    try:
-        for arm in ARMS:
-            log = None if a.check else (root / f"{arm}.log").open("x")
-            try:
-                proc = subprocess.Popen(
-                    common + ["--arm", arm],
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                active[arm] = proc
-                print("Starting", arm, proc.pid, log.name if log else "", flush=True)
-            finally:
-                if log:
-                    log.close()
-        while active:
-            for arm, proc in list(active.items()):
-                rc = proc.poll()
-                if rc is None:
-                    continue
-                del active[arm]
-                if rc:
-                    failures.append(arm)
-                print("Finished" if not rc else "FAILED", arm, "exit", rc, flush=True)
-            if active:
-                time.sleep(1)
-    finally:
-        for proc in active.values():
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        for proc in active.values():
-            proc.wait()
-    if failures:
-        raise SystemExit("Failed arms: " + ", ".join(failures))
+    launch(common, ARMS, root, a.check)
     if not a.check:
         summarize(root, a.seed, a.smoke)
     print(
