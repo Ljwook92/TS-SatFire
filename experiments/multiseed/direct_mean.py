@@ -28,7 +28,7 @@ SPEC = g.GRID["boundary_b3"]
 class DirectMean(original.Direct):
     """Same initialization, encoder, B3 skip and decoder as the projected controls."""
 
-    def __init__(self, r, arm):
+    def __init__(self, r, arm, *, boundary=True):
         check(arm in ARMS, "Unknown arm")
         super().__init__(r, 6, peaks=arm == "direct31")
         # Parent forward calls temporal_projection(deep.mean(2)). Identity has
@@ -44,6 +44,8 @@ class DirectMean(original.Direct):
             and self.up256[0].in_channels == 96,
             "Input/B3/decoder mismatch",
         )
+        if not boundary:
+            del self.encoder.history
 
 
 def probe(ref, w):
@@ -114,13 +116,14 @@ def probe(ref, w):
         del net, seg, edge, main, grads
 
 
-def fit(ref, w, arm, p, workers, device="cuda", epochs=20):
+def fit(ref, w, arm, p, workers, device="cuda", epochs=20, *, boundary=True):
     r = ref.r
-    sets = g.datasets(ref, w, g.CACHE, SPEC, "no_d", None)
+    spec = SPEC if boundary else g.GRID["no_gates"]
+    sets = g.datasets(ref, w, g.CACHE, spec, "no_d", None)
     train, val, test = sets
-    model = DirectMean(r, arm).to(device)
+    model = DirectMean(r, arm, boundary=boundary).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
-    ident = (arm, "mean_b3_loss", 6)
+    ident = (arm, "mean_b3_loss" if boundary else "mean_no_gate_loss", 6)
     print(
         "TS6",
         arm,

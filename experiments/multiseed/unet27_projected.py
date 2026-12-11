@@ -59,7 +59,8 @@ class Direct(nn.Module):
             u.shape[1:3] == (self.t, 19) and v.shape[1:4] == (2, self.t, 8),
             "Wrong satellite/environment layout",
         )
-        check(b is not None and b.shape[1:3] == (self.t, 3), "B3 missing")
+        if hasattr(self.encoder, "history"):
+            check(b is not None and b.shape[1:3] == (self.t, 3), "B3 missing")
         parts = [u, v[:, 0]]
         if self.peaks:
             parts.append(v[:, 1, :, [3, 4, 6, 7]])
@@ -68,8 +69,10 @@ class Direct(nn.Module):
         mid = enc.mid(F.avg_pool3d(hi, (1, 2, 2)))
         deep = enc.deep(F.avg_pool3d(mid, (1, 2, 2)))
         bottleneck = self.temporal_projection(deep.mean(2))
-        gate = enc.history(b.transpose(1, 2)).squeeze(2)
-        skip = hi[:, :, -1] * (1 + gate.tanh())
+        skip = hi[:, :, -1]
+        if hasattr(enc, "history"):
+            gate = enc.history(b.transpose(1, 2)).squeeze(2)
+            skip = skip * (1 + gate.tanh())
 
         def up(x):
             return F.interpolate(
@@ -82,7 +85,7 @@ class Direct(nn.Module):
 
 
 def terms(r, net, x):
-    _, pred = net(x["v"], x["valid"], x["u"], x["boundary"])
+    _, pred = net(x["v"], x["valid"], x["u"], x.get("boundary"))
     return (
         r.segmentation_loss(pred, x["new"], x["eligible"]),
         r.boundary_loss(pred, x["owner"], x["new"]),
