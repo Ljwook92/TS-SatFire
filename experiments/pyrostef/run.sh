@@ -22,11 +22,11 @@ cd "$OUT"
 case "${1:-}" in
  prepare)
     [[ -d "$DATA" ]] || { echo "Set TS_SATFIRE_ROOT to the raw TS-SatFire path. Missing $DATA"; exit 1; }
-    if ! "$PY" -c 'import pytest' 2>/dev/null; then
+    TEST_PATH="$OUT/test-deps:$PYTHONPATH"
+    if ! PYTHONPATH="$TEST_PATH" "$PY" -c 'import pytest' 2>/dev/null; then
         "$PY" -m pip install --target "$OUT/test-deps" 'pytest>=7,<9'
-        export PYTHONPATH="$OUT/test-deps:$PYTHONPATH"
     fi
-    "$PY" -m pytest -q "$SRC/tests"
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$TEST_PATH" "$PY" -m pytest -q "$SRC/tests"
     if [[ ! -e manifest ]]; then
         temp=$(mktemp -d "$OUT/build.XXXXXXXX")
         "$PY" "$HERE/make_windows.py" --data-root "$DATA" --spread "$SPREAD" --out "$temp"
