@@ -14,7 +14,8 @@ run_vibe_stage() {
     "$PY" -u "$HERE/vibe.py" "$@" 2>&1 | tee -a "$VIBE_OUT/$1.log"
 }
 case "${1:-}" in
+    parallel) "$PY" -u "$HERE/vibe_parallel.py" "${@:2}" 2>&1 | tee -a "$VIBE_OUT/parallel.log" ;;
     start) run_vibe_stage prepare && run_vibe_stage smoke && run_vibe_stage all ;;
     prepare|smoke|all|report|seed) run_vibe_stage "$@" ;;
-    *) echo "Usage: bash vibe.sh start|prepare|smoke|all|report|seed N"; exit 2 ;;
+    *) echo "Usage: bash vibe.sh start|prepare|smoke|all|report|seed N|parallel N"; exit 2 ;;
 esac
