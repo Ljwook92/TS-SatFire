@@ -28,3 +28,18 @@ All models share the original aligned inputs, 19-channel environmental zero fill
 Results in vibe-net-ts246-env-nan0-fullpixel-ablation-v1 include ts{T}-{seed}.log and per_seed.csv. After 45/45, summary.csv contains mean and sample SD and table_iv.csv contains means ordered TS2 / 4 / 6.
 
 Past-fire exclusion is disabled for all three models. The target still represents first detection outside the cumulative footprint. The auxiliary boundary loss, AF/BA validity rules and ViBE-Net history inputs are unchanged. The completed masked experiments are read only. If available, their configuration, target counts and dates are checked before producing masked_minus_fullpixel.csv and masked_minus_fullpixel_mean.csv. Positive metric differences favor the masked run. These differences include training, validation selection and test effects.
+
+## Table II, TS6 baseline comparison with no past-fire exclusion
+
+Run from this folder on one allocated GPU. Requires the same archives as the full-pixel ablation, including the five completed TS6 full-pixel ViBE-Net results. No ViT pretraining is needed. Swin uses the repository legacy implementation and requires MONAI, einops and torchinfo. The runner automatically searches the previous TS-SatFire-transfer/experiments/projected19/.transfer-deps under SATFIRE_ROOT.
+
+    export SATFIRE_ROOT=/home/jlc3q/data/SatFire
+    PY=$SATFIRE_ROOT/envs/boundary-gpu-v1/bin/python
+    "$PY" -u baselines.py all --inputs raw27 --jobs 5 --workers 1
+    "$PY" -u baselines.py report --inputs raw27
+
+Run check to validate the environment without launching training. Each model runs seeds 4211–4215 concurrently, in order ConvLSTM, Patchwise-ConvLSTM, SwinUNETR-3D. Rerun all to resume. If the device lacks space for five workers, reduce --jobs or limit only Swin with --swin-jobs 2. One queue at a time. Read logs in spacetime_vit_runs/vibe-net-ts6-fullpixel-baselines-v1/raw27/{convlstm,patchwise,swin}/{seed}/train.log. The report writes per_seed.csv and, after 15 new fits, summary.csv and vibe_minus_baseline_pp_counts.csv. Positive score differences favor ViBE-Net. Counts are differences in pixel observations.
+
+Default raw27 uses the eight daily VIIRS and 19 environmental predictors with the exact FullPixel loader and stats.npy of the archived TS6 experiment. All 65,536 pixels enter spread segmentation loss and scoring. The cumulative-difference target, alignment, 1519/200/710 windows and 24 test fires stay fixed. Selection uses the earliest maximum validation event macro IoU over 20 epochs with threshold 0.5. These are adapted model comparisons. The two recurrent networks now have 27 input channels instead of five (308321 and 312546 trainable parameters). They retain the original auxiliary boundary loss. Swin (33173510) uses only the spread loss. ViBE-Net retains its extra fire history, AF/BA pathway and auxiliary objectives.
+
+Optional --inputs wang5 preserves the five engineered recurrent inputs (282977 and 287202 parameters). It uses zero-filled raw environmental inputs before deriving wind components, training-only scaling and two AF history indicators. It shares the raw27 Swin run, writes a separate wang5 report and is not a 27-channel comparison.
