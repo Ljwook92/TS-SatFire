@@ -1,4 +1,4 @@
-"""Table IV. Five seeds, fixed TS6 masked preprocessing, no ViT pretraining."""
+"""Table IV. Five seeds, all pixels eligible for spread, no ViT pretraining."""
 
 import argparse, fcntl, gc, hashlib, json, random, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -8,8 +8,8 @@ from train import g, torch, np, pd, check, SEEDS, METRICS, ROLES
 import unet
 
 HERE = Path(__file__).resolve()
-FINAL = g.ROOT / "vibe-net-ts6-env-nan0-masked-v1"
-OUT = g.ROOT / "vibe-net-ts246-env-nan0-masked-ablation-v1"
+FINAL = g.ROOT / "vibe-net-ts6-env-nan0-fullpixel-v1"
+OUT = g.ROOT / "vibe-net-ts246-env-nan0-fullpixel-ablation-v1"
 ARMS = {"boundary_b3": "ViBE-Net", "no_gates": "U-Net + ViT", "unet": "U-Net"}
 LENGTHS = (2, 4, 6)
 AUDIT = {
@@ -93,7 +93,7 @@ def settings(cfg, t, s, m):
         seed=s,
         arm=m,
         base=cfg,
-        eligible_mask=True,
+        eligible_mask=False,
         env_stats=g.sha(FINAL / "stats.npy"),
         threshold=0.5,
         spread_epochs=base.EPOCHS,
@@ -109,7 +109,8 @@ def datasets(w, m):
     stats = np.load(FINAL / "stats.npy")
     spec = g.GRID["no_gates" if m == "unet" else m]
     return tuple(
-        base.EnvZero(w[w.role.eq(r)], g.CACHE, stats, spec, "no_d", None) for r in ROLES
+        base.FullPixel(w[w.role.eq(r)], g.CACHE, stats, spec, "no_d", None)
+        for r in ROLES
     )
 
 
@@ -134,6 +135,7 @@ def run(ref, cfg, w, t, s, m, workers, device="cuda"):
             np.random.seed(s)
             torch.manual_seed(s)
             sets = datasets(w, m)
+            base.check_mask(ref, sets)
             print("Training", t, s, m, "ViT epoch", c.get("vit_epoch"), flush=True)
             if m == "unet":
                 unet.train_unet(ref, sets, w, p, workers, base.EPOCHS, device)
@@ -150,6 +152,56 @@ def run(ref, cfg, w, t, s, m, workers, device="cuda"):
                     )
                 g.atomic(g.validate(result, test), p / "test.csv")
         print("Complete", t, s, m, base.score(p, test), flush=True)
+
+
+def paired(df):
+    """Paired changes in percentage points, positive when masking improves scores."""
+    rows = []
+    for t in LENGTHS:
+        _, cfg, w = setup(t)
+        test = w[w.role.eq("test_ba")]
+        for m, name in ARMS.items():
+            for seed in SEEDS:
+                old = Path(
+                    str(folder(t, seed, m)).replace(
+                        "env-nan0-fullpixel-", "env-nan0-masked-"
+                    )
+                )
+                if not (old / "test.csv").exists():
+                    print("Skipping optional paired comparison, missing", old)
+                    return
+                prior = g.read(old / "settings.json")
+                current = g.read(folder(t, seed, m) / "settings.json")
+                keys = [
+                    "base",
+                    "seed",
+                    "windows",
+                    "env_stats",
+                    "threshold",
+                    "spread_epochs",
+                ]
+                if m != "unet":
+                    keys += ["vit_sha256", "vit_epoch"]
+                if not archived(t, m):
+                    keys += ["ts", "arm"]
+                check(
+                    prior["eligible_mask"] is True
+                    and all(prior[k] == current[k] for k in keys),
+                    f"Unmatched masked experiment {old}",
+                )
+                rows.append(dict(ts=t, model=name, seed=seed, **base.score(old, test)))
+    keys = ["ts", "model", "seed"]
+    mask = pd.DataFrame(rows).set_index(keys, verify_integrity=True)
+    raw = df.set_index(keys, verify_integrity=True)
+    cols = METRICS + base.COUNTS
+    diff = (mask[cols] - raw[cols]).reset_index()
+    check(len(diff) == 45 and diff.notna().all().all(), "Incomplete seed pairs")
+    g.atomic(diff, OUT / "masked_minus_fullpixel.csv")
+    means = diff.groupby(["ts", "model"])[cols].mean()
+    g.atomic(means.reset_index(), OUT / "masked_minus_fullpixel_mean.csv")
+    print(
+        "Masked minus full pixel (pp and counts)", means.round(4).to_string(), sep="\n"
+    )
 
 
 def report():
@@ -170,7 +222,9 @@ def report():
                 if archived(t, m):
                     check(
                         c["seed"] == s
-                        and c["eligible_mask"]
+                        and c["eligible_mask"] is False
+                        and c["threshold"] == 0.5
+                        and c["spread_epochs"] == base.EPOCHS
                         and c["env_stats"] == g.sha(FINAL / "stats.npy")
                         and c["windows"] == g.sha(g.SRC[t] / "spread_windows.csv")
                         and c["base"] == cfg
@@ -205,6 +259,7 @@ def report():
             ]
         )
         g.atomic(table, OUT / "table_iv.csv")
+        paired(df)
         print("TS 2 / 4 / 6 (%)", table.to_string(index=False), OUT, sep="\n")
 
 
@@ -240,6 +295,7 @@ def main():
             c = settings(cfg, t, s, "no_gates")
             model(ref, c)
             print("PASS ViT", t, s, c["vit_epoch"], flush=True)
+        base.check_mask(ref, datasets(w, "boundary_b3"))
         print("PASS TS", t, g.COUNTS[t], flush=True)
     report()
     if a.action == "check":

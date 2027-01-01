@@ -12,9 +12,9 @@ Use --masked on each command to retain the original prior-fire constraint instea
 
 Only the 19 environmental channels change preprocessing. NaNs become raw zeros in both training moments (original 8-pixel sampling stride, 124 training fires) and input windows. The original alignment, VIIRS, B3 and targets stay fixed. The default includes every pixel in spread loss, validation and testing. AF/BA label validity and the auxiliary boundary term remain intact. Each seed (4211–4215) starts from its own saved ViT weights and fine-tunes jointly for 20 epochs. Highest validation event macro IoU selects the checkpoint at threshold 0.5. Test metrics are percentages with sample SD across seeds.
 
-## TS 2 / 4 / 6 masked ablation (Table IV)
+## TS 2 / 4 / 6 full-pixel ablation (Table IV)
 
-Use ablation.py for this experiment. The previously completed five masked TS6 ViBE-Net fits and their stats.npy must exist under vibe-net-ts6-env-nan0-masked-v1. The original code snapshots, cache and native ViT archives must be visible through SATFIRE_ROOT. Run from this directory in an allocated GPU session.
+Use ablation.py for this experiment. The previously completed five full-pixel TS6 ViBE-Net fits and their stats.npy must exist under vibe-net-ts6-env-nan0-fullpixel-v1. The original code snapshots, cache and native ViT archives must be visible through SATFIRE_ROOT. Run from this directory in an allocated GPU session.
 
     export SATFIRE_ROOT=/home/jlc3q/data/SatFire
     PY=$SATFIRE_ROOT/envs/boundary-gpu-v1/bin/python
@@ -23,6 +23,8 @@ Use ablation.py for this experiment. The previously completed five masked TS6 Vi
 
 The all action first checks the input files and ViT checkpoints. Use check for that phase alone. Each seed runs TS2, TS4 and TS6 in order, with up to five concurrent seeds. Optional --ts 2 4 limits new fits. Start only one queue per output directory. Repeating the same command skips completed runs and resumes interrupted fits from last.pt. Reduce --jobs or use --workers 0 for constrained allocations.
 
-All models share the original aligned inputs, 19-channel environmental zero fill before scaling, training statistics from the completed masked TS6 run, prior-fire mask, auxiliary boundary loss, 20 epochs, validation macro IoU selection and threshold 0.5. U-Net uses 27 direct channels. U-Net + ViT adds the native AF/BA pathway and has no history gate. ViBE-Net includes the three history inputs and gate. Both ViT arms start from the same saved weights per TS and seed and fine-tune independently. There is no pretraining fallback.
+All models share the original aligned inputs, 19-channel environmental zero fill before scaling, training statistics from the completed full-pixel TS6 run, all 65,536 pixels in spread loss and scoring, auxiliary boundary loss, 20 epochs, validation macro IoU selection and threshold 0.5. U-Net uses 27 direct channels. U-Net + ViT adds the native AF/BA pathway and has no history gate. ViBE-Net includes the three history inputs and gate. Both ViT arms start from the same saved weights per TS and seed and fine-tune independently. There is no pretraining fallback.
 
-Results in vibe-net-ts246-env-nan0-masked-ablation-v1 include ts{T}-{seed}.log and per_seed.csv. After 45/45, summary.csv contains mean and sample SD and table_iv.csv contains means ordered TS2 / 4 / 6.
+Results in vibe-net-ts246-env-nan0-fullpixel-ablation-v1 include ts{T}-{seed}.log and per_seed.csv. After 45/45, summary.csv contains mean and sample SD and table_iv.csv contains means ordered TS2 / 4 / 6.
+
+Past-fire exclusion is disabled for all three models. The target still represents first detection outside the cumulative footprint. The auxiliary boundary loss, AF/BA validity rules and ViBE-Net history inputs are unchanged. The completed masked experiments are read only. If available, their configuration, target counts and dates are checked before producing masked_minus_fullpixel.csv and masked_minus_fullpixel_mean.csv. Positive metric differences favor the masked run. These differences include training, validation selection and test effects.
