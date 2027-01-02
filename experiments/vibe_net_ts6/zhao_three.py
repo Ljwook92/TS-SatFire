@@ -16,7 +16,10 @@ import baseline_models as bm
 from train import g, check, torch, np, pd, SEEDS, EPOCHS
 
 HERE = Path(__file__).resolve()
-OUT = g.ROOT / "vibe-net-ts6-zhao-three-v1"
+OLD = g.ROOT / "vibe-net-ts6-zhao-three-v1"
+OUT = g.ROOT / "vibe-net-ts6-zhao-three-v2"
+OLD_SCRIPT = "f7621bf7d784b7148b903d87e3b6a7df269a9cea64e0b75d31033317d96ed834"
+UNETR_COUNTS = {"af": 34806506, "ba": 34806506, "pred": 36693434}
 MODELS = ("unet3d", "attunet3d", "unetr3d")
 TASKS = ("pred", "af", "ba")
 EXPECTED = {"pred": (24, 710), "af": (17, 34), "ba": (20, 124)}
@@ -29,15 +32,21 @@ def build(arm, task):
 
     args = dict(spatial_dims=3, in_channels=27 if task == "pred" else 8, out_channels=2)
     if arm == "unetr3d":
-        return UNETR(
+        # Zhao et al. (2025), p. 8. Table 3 corresponds to eight input bands.
+        model = UNETR(
             **args,
             img_size=(6, 256, 256),
             norm_name="batch",
-            feature_size=16,
+            feature_size=36,
             patch_size=(1, 16, 16),
             hidden_size=384,
             mlp_dim=1536,
         )
+        count = sum(v.numel() for v in model.parameters() if v.requires_grad)
+        check(
+            count == UNETR_COUNTS[task], f"Unexpected UNETR-3D size for {task}: {count}"
+        )
+        return model
     return {"unet3d": UNet, "attunet3d": AttentionUnet}[arm](
         **args, channels=(64, 128, 256, 512, 1024), strides=(1, 2, 2)
     )
@@ -190,12 +199,15 @@ def fit(ref, w, sets, model, p, task, workers, device="cuda"):
 
 
 def folder(arm, task, s):
+    old = OLD / arm / task / str(s)
+    if arm != "unetr3d" and (old / "settings.json").exists():
+        return old
     return OUT / arm / task / str(s)
 
 
 def settings(cfg, arm, task, s):
     legacy = bm.LEGACY / "spatial_models"
-    return dict(
+    config = dict(
         arm=arm,
         task=task,
         seed=s,
@@ -221,6 +233,21 @@ def settings(cfg, arm, task, s):
         },
     )
 
+    if arm == "unetr3d":
+        config.update(
+            feature_size=36, hidden_size=384, mlp_dim=1536, patch_size=[1, 16, 16]
+        )
+    return config
+
+
+def verify_settings(p, expected):
+    saved = g.read(p / "settings.json")
+    if p.is_relative_to(OLD):
+        check(expected["arm"] != "unetr3d", "Incompatible v1 UNETR")
+        # Only the two unchanged CNNs from commit def9002 may resume in place.
+        expected["scripts"][str(HERE.relative_to(HERE.parents[2]))] = OLD_SCRIPT
+    check(saved == expected, f"Settings changed in {p}")
+
 
 def worker(ref, cfg, w, arm, task, s, workers):
     p = folder(arm, task, s)
@@ -233,9 +260,11 @@ def worker(ref, cfg, w, arm, task, s, workers):
         torch.manual_seed(s)
         model = build(arm, task)
         params = sum(v.numel() for v in model.parameters() if v.requires_grad)
-        ref.data.freeze(
-            p / "settings.json", dict(settings(cfg, arm, task, s), parameters=params)
-        )
+        expected = dict(settings(cfg, arm, task, s), parameters=params)
+        if (p / "settings.json").exists():
+            verify_settings(p, expected)
+        else:
+            ref.data.freeze(p / "settings.json", expected)
         if not (p / "test.csv").exists():
             print(arm, task, s, params, "parameters")
             fit(ref, w, datasets(ref, w, task), model.cuda(), p, task, workers)
@@ -257,7 +286,9 @@ def report(cfg, w, runs):
             continue
         info = g.read(p / "settings.json")
         params = info.pop("parameters")
-        check(info == settings(cfg, arm, task, s), f"Settings changed in {p}")
+        verify_settings(p, dict(settings(cfg, arm, task, s), parameters=params))
+        if arm == "unetr3d":
+            check(params == UNETR_COUNTS[task], "Wrong UNETR parameter count")
         hist = g.frame(p / "history.csv")
         epoch = g.read(p / "selection.json")["epoch"]
         check(
@@ -288,6 +319,7 @@ def report(cfg, w, runs):
         )
         print(means.round(4).to_string(index=False))
         if len(rows) == len(runs) and set(runs) == set(product(MODELS, TASKS, SEEDS)):
+            OUT.mkdir(parents=True, exist_ok=True)
             g.atomic(df, OUT / "by_seed.csv")
             g.atomic(means, OUT / "means.csv")
 
