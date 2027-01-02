@@ -55,3 +55,17 @@ Run in this directory on one GPU with the original reference cache and reference
 The optional check loads each spread-validation selection strictly and tests a window per task. Each full evaluation creates a unique vibe-net-ts6-fullpixel-afba-* directory under spacetime_vit_runs. It scores the AF and BA outputs of the fine-tuned ViT at 0.5 on known pixels. Empty prediction and target score 1 on a labeled slot. Fully unlabeled slots have no score. The spread exclusion mask plays no role.
 
 table_ii_last_slot.csv reports the final input observation used by the spread decoder (AF 17 fires, 34 slots and BA 20 fires, 124 slots). summary.csv also reports all valid slots including repeated dates in overlapping windows (AF 17 fires, 204 slots and BA 21 fires, 738 slots), and AF sensitivity excluding three known overlaps. These cohorts have different coverage and should be labeled explicitly in published comparisons. Scores average slots within fires and then fires equally, followed by five-seed means and sample SD in percent. See by_seed.csv for checkpoint provenance, by_fire.csv for event scores and individual CSVs for slot-level counts.
+
+## Three additional TS6 baselines for Table II
+
+Run from experiments/vibe_net_ts6 with SATFIRE_ROOT and PY set as above. The full-pixel statistics and reference cache must be available.
+
+    "$PY" -u zhao_three.py check
+    "$PY" -u zhao_three.py all --jobs 1 --workers 1
+    "$PY" -u zhao_three.py report
+
+The three networks each train separately for AF, BA and Pred. The default repeats each of nine configurations on the same splits with seeds 4211 through 4215. Use --models unet3d attunet3d unetr3d, --tasks pred af ba or --seeds 4211 to select subsets. Increase --jobs only when the GPU has enough memory. Each worker uses a separate lock, skips completed fits and resumes interrupted fits at the next saved epoch. Logs and checkpoints are in spacetime_vit_runs/vibe-net-ts6-zhao-three-v1/<model>/<task>/<seed>. The complete default report saves by_seed.csv and means.csv.
+
+These are retrainings under our protocol. AF and BA use the corresponding eight-band views, supervise known pixels across all six slots, and score the final valid observation at slot six (34 AF dates across 17 fires and 124 BA dates across 20 fires). Pred averages the six foreground logits, uses 27 channels and includes all pixels in 710 test windows across 24 fires. All fits use AdamW, 20 epochs, batch size one, BCE plus soft Dice and a threshold of 0.5. Highest validation event-mean IoU selects the earliest best epoch. IoU and F1 are averaged over dates per fire, then over fires and finally over seeds.
+
+The legacy UNETR-3D uses the reduced 384/1536 configuration with feature size 16 and 1x16x16 patches. The class fixes the upsampling strides internally. Its measured parameter counts differ from the published Table 3. Keep these retrainings separate from published scores. ViBE-Net shares detection and prediction weights, so the number of independent fits differs.
