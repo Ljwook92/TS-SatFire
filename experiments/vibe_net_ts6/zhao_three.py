@@ -18,6 +18,8 @@ from train import g, check, torch, np, pd, SEEDS, EPOCHS
 HERE = Path(__file__).resolve()
 OLD = g.ROOT / "vibe-net-ts6-zhao-three-v1"
 OUT = g.ROOT / "vibe-net-ts6-zhao-three-v2"
+DETECTION = g.ROOT / "vibe-net-ts6-zhao-three-v3"
+V2_SCRIPT = "9691737f27bf16efc468837113dfa58abd6c2af95dd635cecb29ac8c929bf498"
 OLD_SCRIPT = "f7621bf7d784b7148b903d87e3b6a7df269a9cea64e0b75d31033317d96ed834"
 UNETR_COUNTS = {"af": 34806506, "ba": 34806506, "pred": 36693434}
 MODELS = ("unet3d", "attunet3d", "unetr3d")
@@ -52,6 +54,21 @@ def build(arm, task):
     )
 
 
+def detection_validation(det):
+    # The reference generator clamps multiple tail starts to the same TS6 window.
+    # Count the identical window once per fire in validation only.
+    val = det[det.role.eq("val")]
+    unique = val.drop_duplicates(["event", "indices"])
+    check(
+        len(val) == 278
+        and len(unique) == 213
+        and unique.event.nunique() == 13
+        and not unique.duplicated(["event", "last_input"]).any(),
+        "Unexpected validation dates or TS6 input indices",
+    )
+    return unique
+
+
 def datasets(ref, w, task):
     if task == "pred":
         sets = protocol.datasets(w, "no_gates")
@@ -74,7 +91,7 @@ def datasets(ref, w, task):
     )
     return tuple(
         g.Detection8(rows, g.CACHE, stats)
-        for rows in (det[det.role == "train"], det[det.role == "val"], test)
+        for rows in (det[det.role == "train"], detection_validation(det), test)
     )
 
 
@@ -199,6 +216,8 @@ def fit(ref, w, sets, model, p, task, workers, device="cuda"):
 
 
 def folder(arm, task, s):
+    if task in ("af", "ba"):
+        return DETECTION / arm / task / str(s)
     old = OLD / arm / task / str(s)
     if arm != "unetr3d" and (old / "settings.json").exists():
         return old
@@ -233,6 +252,8 @@ def settings(cfg, arm, task, s):
         },
     )
 
+    if task in ("af", "ba"):
+        config["validation"] = "unique_event_indices_213"
     if arm == "unetr3d":
         config.update(
             feature_size=36, hidden_size=384, mlp_dim=1536, patch_size=[1, 16, 16]
@@ -242,6 +263,14 @@ def settings(cfg, arm, task, s):
 
 def verify_settings(p, expected):
     saved = g.read(p / "settings.json")
+    key = str(HERE.relative_to(HERE.parents[2]))
+    if (
+        p.is_relative_to(OUT)
+        and expected["task"] == "pred"
+        and saved["scripts"][key] == V2_SCRIPT
+    ):
+        # Pred training, selection and test paths are unchanged.
+        expected["scripts"][key] = V2_SCRIPT
     if p.is_relative_to(OLD):
         check(expected["arm"] != "unetr3d", "Incompatible v1 UNETR")
         # Only the two unchanged CNNs from commit def9002 may resume in place.
@@ -319,9 +348,9 @@ def report(cfg, w, runs):
         )
         print(means.round(4).to_string(index=False))
         if len(rows) == len(runs) and set(runs) == set(product(MODELS, TASKS, SEEDS)):
-            OUT.mkdir(parents=True, exist_ok=True)
-            g.atomic(df, OUT / "by_seed.csv")
-            g.atomic(means, OUT / "means.csv")
+            DETECTION.mkdir(parents=True, exist_ok=True)
+            g.atomic(df, DETECTION / "by_seed.csv")
+            g.atomic(means, DETECTION / "means.csv")
 
 
 def main():
@@ -338,6 +367,17 @@ def main():
         len(runs) == len(set(runs)) and a.jobs > 0 and a.workers >= 0, "Invalid options"
     )
     ref, cfg, w = protocol.setup(6)
+    if a.action in ("check", "all", "report") and set(a.tasks).intersection(
+        {"af", "ba"}
+    ):
+        val = detection_validation(g.detection_rows(ref, w))
+        print(
+            "PASS AF/BA validation",
+            len(val),
+            "unique TS6 windows across",
+            val.event.nunique(),
+            "fires",
+        )
     if a.action == "report":
         return report(cfg, w, runs)
     check(torch.cuda.is_available(), "CUDA required")
