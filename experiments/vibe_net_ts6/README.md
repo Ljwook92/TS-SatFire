@@ -43,3 +43,15 @@ Run check to validate the environment without launching training. Each model run
 Default raw27 uses the eight daily VIIRS and 19 environmental predictors with the exact FullPixel loader and stats.npy of the archived TS6 experiment. All 65,536 pixels enter spread segmentation loss and scoring. The cumulative-difference target, alignment, 1519/200/710 windows and 24 test fires stay fixed. Selection uses the earliest maximum validation event macro IoU over 20 epochs with threshold 0.5. These are adapted model comparisons. The two recurrent networks now have 27 input channels instead of five (308321 and 312546 trainable parameters). They retain the original auxiliary boundary loss. Swin (33173510) uses only the spread loss. ViBE-Net retains its extra fire history, AF/BA pathway and auxiliary objectives.
 
 Optional --inputs wang5 preserves the five engineered recurrent inputs (282977 and 287202 parameters). It uses zero-filled raw environmental inputs before deriving wind components, training-only scaling and two AF history indicators. It shares the raw27 Swin run, writes a separate wang5 report and is not a 27-channel comparison.
+
+## AF and BA from the final full-pixel TS6 checkpoints
+
+Run in this directory on one GPU with the original reference cache and reference-qufIYk snapshot (including af_overlap.csv). Reads all five completed vibe-net-ts6-env-nan0-fullpixel-v1/{seed}/ts6/spread folders. No pretraining, fitting or threshold selection occurs.
+
+    export SATFIRE_ROOT=/home/jlc3q/data/SatFire
+    PY=$SATFIRE_ROOT/envs/boundary-gpu-v1/bin/python
+    "$PY" -u eval_afba.py --check && "$PY" -u eval_afba.py
+
+The optional check loads each spread-validation selection strictly and tests a window per task. Each full evaluation creates a unique vibe-net-ts6-fullpixel-afba-* directory under spacetime_vit_runs. It scores the AF and BA outputs of the fine-tuned ViT at 0.5 on known pixels. Empty prediction and target score 1 on a labeled slot. Fully unlabeled slots have no score. The spread exclusion mask plays no role.
+
+table_ii_last_slot.csv reports the final input observation used by the spread decoder (AF 17 fires, 34 slots and BA 20 fires, 124 slots). summary.csv also reports all valid slots including repeated dates in overlapping windows (AF 17 fires, 204 slots and BA 21 fires, 738 slots), and AF sensitivity excluding three known overlaps. These cohorts have different coverage and should be labeled explicitly in published comparisons. Scores average slots within fires and then fires equally, followed by five-seed means and sample SD in percent. See by_seed.csv for checkpoint provenance, by_fire.csv for event scores and individual CSVs for slot-level counts.
